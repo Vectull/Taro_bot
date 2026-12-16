@@ -1,0 +1,142 @@
+<?php
+
+namespace App\Services\Tarot;
+
+use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\Http;
+use Throwable;
+
+class Interpreter
+{
+    private const ERROR = 'Трактовка сейчас недоступна.';
+
+    private function changesResult(string $text): bool
+    {
+        $cards = require resource_path('tarot/major_arcana.php');
+        $symbols = array_merge($cards, BirthNumber::SYMBOLS);
+        foreach ($symbols as $symbol) {
+            $name = preg_replace('/^(?:0|[IVX]+)\. /', '', $symbol);
+            if (preg_match('/\b'.preg_quote($name, '/').'\b/iu', $text)) {
+                return true;
+            }
+        }
+
+        return (bool) preg_match('/\b(?:число|цифра)\s*[—:–-]?\s*(?:один|два|три|четыре|пять|шесть|семь|восемь|девять)\b/iu', $text);
+    }
+
+    private function allowed(string $type, array $result): bool
+    {
+        $deck = require resource_path('tarot/major_arcana.php');
+
+        return match ($type) {
+            'Карта дня' => array_keys($result) === ['карта'] && in_array($result['карта'], $deck, true),
+            'Расклад на три карты' => array_keys($result) === DailyCard::POSITIONS
+                && count(array_filter($result, fn ($card) => in_array($card, $deck, true))) === 3
+                && count(array_unique($result)) === 3,
+            'Нумерология' => array_keys($result) === ['число'] && in_array($result['число'], range(1, 9), true),
+            'Тотем' => array_keys($result) === ['животное'] && in_array($result['животное'], BirthNumber::SYMBOLS, true),
+            default => false,
+        };
+    }
+
+    public function explain(int $id, string $type, array $result, ?string $day = null): string
+    {
+        if (! $this->allowed($type, $result) || ! config('tarot.openai.key') || ! config('tarot.openai.model')) {
+            return self::ERROR;
+        }
+
+        try {
+            $user = hash_hmac('sha256', (string) $id, config('app.key'));
+            $answer = Cache::lock("gpt:busy:$user", 30)->get(function () use ($user, $day, $type, $result) {
+                $key = "gpt:daily:$user:$day";
+                if ($day !== null && ($cached = Cache::get($key)) !== null) {
+                    return $cached;
+                }
+                if (! $this->reserve($user)) {
+                    return 'Дневной лимит трактовок исчерпан.';
+                }
+                $text = $this->generate($type, $result);
+                if ($day !== null && $text !== null) {
+                    Cache::put($key, $text, now()->addDays(3));
+                }
+
+                return $text;
+            });
+
+            return $answer ?: self::ERROR;
+        } catch (Throwable) {
+            // HTTP exceptions can contain authentication details. Never report them.
+            return self::ERROR;
+        }
+    }
+
+    private function reserve(string $user): bool
+    {
+        // Reserve before sending. Even a timed-out request may have been billed.
+        return Cache::lock('gpt:budget', 5)->block(1, function () use ($user) {
+            $now = now('Europe/Moscow');
+            $day = $now->toDateString();
+            $global = "gpt:total:$day";
+            $personal = "gpt:user:$day:$user";
+            $total = Cache::get($global, 0);
+            $used = Cache::get($personal, 0);
+            if ($total >= config('tarot.openai.bot_limit') || $used >= config('tarot.openai.user_limit')) {
+                return false;
+            }
+
+            return Cache::put($global, $total + 1, 172800) && Cache::put($personal, $used + 1, 172800);
+        });
+    }
+
+    private function generate(string $type, array $result): ?string
+    {
+        $config = config('tarot.openai');
+        $response = Http::withoutRedirecting()->withToken($config['key'])->connectTimeout(3)
+            ->timeout(max(1, min(12, $config['timeout'])))
+            ->post('https://api.openai.com/v1/responses', [
+                'model' => $config['model'],
+                'store' => false,
+                'tools' => [],
+                'max_output_tokens' => max(64, min(600, $config['max_tokens'])),
+                'instructions' => 'На русском языке предложи возможный смысл символов с учётом позиций. '
+                    .'В interpretation дай 2–4 коротких предложения с точками, в question один вопрос для самоанализа. '
+                    .'Не называй карты, животных и числа. Без предсказаний, обещаний событий, медицинских, юридических и финансовых советов.',
+                'input' => json_encode(compact('type', 'result'), JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR),
+                'text' => ['format' => [
+                    'type' => 'json_schema', 'name' => 'reading', 'strict' => true,
+                    'schema' => [
+                        'type' => 'object',
+                        'properties' => ['interpretation' => ['type' => 'string'], 'question' => ['type' => 'string']],
+                        'required' => ['interpretation', 'question'],
+                        'additionalProperties' => false,
+                    ],
+                ]],
+            ]);
+
+        if (! $response->successful() || $response->json('status') !== 'completed') {
+            return null;
+        }
+        foreach ($response->json('output', []) as $item) {
+            if (($item['type'] ?? null) !== 'message') {
+                continue;
+            }
+            $part = $item['content'][0] ?? [];
+            if (($part['type'] ?? null) !== 'output_text') {
+                return null;
+            }
+            $data = json_decode($part['text'], true, flags: JSON_THROW_ON_ERROR);
+            $body = trim($data['interpretation'] ?? '');
+            $question = trim($data['question'] ?? '');
+            $text = $body."\n\n".$question;
+            if (mb_strlen($text) > 900 || ! preg_match('/^(?:[^.!?]+\.\s*){2,4}$/uD', $body)
+                || ! preg_match('/^[^.!?]+\?$/uD', $question) || $this->changesResult($text)
+                || preg_match('/\d|\b(?:будет|будут|случится|произойд[её]т|сбудется|гарантирую|предстоит|жд[её]т)\b/ui', $text)) {
+                return null;
+            }
+
+            return $text;
+        }
+
+        return null;
+    }
+}
