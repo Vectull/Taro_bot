@@ -16,7 +16,7 @@ class Interpreter
         $symbols = array_merge($cards, BirthNumber::SYMBOLS);
         foreach ($symbols as $symbol) {
             $name = preg_replace('/^(?:0|[IVX]+)\. /', '', $symbol);
-            if (preg_match('/\b'.preg_quote($name, '/').'\b/iu', $text)) {
+            if (preg_match('/\b'.preg_quote($name, '/').'\b/u', $text)) {
                 return true;
             }
         }
@@ -104,19 +104,27 @@ class Interpreter
         ];
 
         if (config('tarot.provider') === 'ollama') {
+            $fields = ['смысл', 'размышление', 'вопрос'];
+            $schema['properties'] = array_fill_keys($fields, ['type' => 'string']);
+            $schema['required'] = $fields;
             $response = Http::withoutRedirecting()->connectTimeout(2)
                 ->timeout(max(1, min(35, config('tarot.ollama.timeout'))))
                 ->post('http://127.0.0.1:11434/api/generate', [
                     'model' => config('tarot.ollama.model'),
-                    'system' => $instructions,
+                    'system' => 'Ты пишешь по-русски для дневника. Объясни символику результата с учётом позиций. '
+                        .'Смысл — одно короткое предложение о теме символа. Размышление — одно предложение о том, как это проявляется в повседневной жизни. '
+                        .'Вопрос — один конкретный вопрос для самоанализа от первого лица. Не повторяй названия и числа. '
+                        .'Без предсказаний, обещаний, медицинских, юридических и финансовых советов.',
                     'prompt' => $input,
                     'stream' => false,
                     'format' => $schema,
-                    'options' => ['num_ctx' => 2048, 'num_predict' => 220, 'temperature' => 0.4],
+                    'keep_alive' => '20m',
+                    'options' => ['num_ctx' => 1024, 'num_predict' => 144, 'temperature' => 0.2,
+                        'num_gpu' => config('tarot.ollama.gpu_layers'), 'num_thread' => 6],
                 ]);
 
             return $response->successful() && $response->json('done') === true
-                ? $this->validateText($response->json('response')) : null;
+                ? $this->validateText($response->json('response'), $result) : null;
         }
 
         $config = config('tarot.openai');
@@ -153,12 +161,40 @@ class Interpreter
         return null;
     }
 
-    private function validateText(string $json): ?string
+    private function validateText(string $json, array $localResult = []): ?string
     {
         $data = json_decode($json, true, flags: JSON_THROW_ON_ERROR);
-        $body = trim($data['interpretation'] ?? '');
-        $question = trim($data['question'] ?? '');
+        if ($localResult) {
+            $parts = [];
+            foreach (['смысл', 'размышление'] as $field) {
+                $part = rtrim(trim($data[$field] ?? ''), '.');
+                if (mb_strlen($part) < 12) {
+                    return null;
+                }
+                $parts[] = $part.'.';
+            }
+            $body = implode(' ', $parts);
+            $question = trim($data['вопрос'] ?? '');
+        } else {
+            $body = trim($data['interpretation'] ?? '');
+            $question = trim($data['question'] ?? '');
+        }
         $text = $body."\n\n".$question;
+        if (str_contains($body, "\n\n") || mb_strlen($body) < 35) {
+            return null;
+        }
+        // Replace only verified subjects. Any unrelated card or number still fails validation.
+        foreach ($localResult as $symbol) {
+            if (is_int($symbol)) {
+                $text = preg_replace('/(?<!\d)'.$symbol.'(?!\d)/u', 'это число', $text);
+
+                continue;
+            }
+            $name = preg_replace('/^(?:0|[IVX]+)\. /', '', $symbol);
+            $text = preg_replace('/\b'.preg_quote($name, '/').'\b/u', 'этот образ', $text);
+        }
+        $text = preg_replace('/(^|[.!?]\s+|[\r\n]+)эт(от образ|о число)/u', '$1Эт$2', $text);
+        [$body, $question] = explode("\n\n", $text, 2);
         if (mb_strlen($text) > 900 || ! preg_match('/^(?:[^.!?]+\.\s*){2,4}$/uD', $body)
             || ! preg_match('/^[^.!?]+\?$/uD', $question) || $this->changesResult($text)
             || preg_match('/\d|\b(?:будет|будут|случится|произойд[её]т|сбудется|гарантирую|предстоит|жд[её]т)\b/ui', $text)) {

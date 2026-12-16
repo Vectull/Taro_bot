@@ -281,7 +281,7 @@ class TelegramWebhookTest extends TestCase
         $url = 'http://127.0.0.1:11434/api/generate';
         Http::fake([$url => Http::sequence()->push([
             'done' => true,
-            'response' => json_encode(['interpretation' => self::BODY, 'question' => self::QUESTION]),
+            'response' => json_encode(['смысл' => 'Образ напоминает о терпении.', 'размышление' => 'Можно дать себе паузу.', 'вопрос' => self::QUESTION]),
         ])->pushStatus(503)]);
         $first = $this->interact('daily_card');
         $this->assertStringContainsString(self::BODY, $first);
