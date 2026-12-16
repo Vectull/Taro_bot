@@ -24,6 +24,7 @@ class TelegramWebhookTest extends TestCase
             'app.key' => str_repeat('k', 32),
             'services.telegram.bot_token' => self::TOKEN,
             'services.telegram.webhook_secret' => self::SECRET,
+            'tarot.provider' => 'openai',
             'tarot.openai.key' => null,
             'tarot.openai.user_limit' => 5,
             'tarot.openai.bot_limit' => 100,
@@ -272,6 +273,27 @@ class TelegramWebhookTest extends TestCase
         $user = hash_hmac('sha256', '42', config('app.key'));
         Cache::lock("gpt:busy:$user", 30)->get(fn () => $this->interact('spread', 42));
         $this->assertCalls(1);
+    }
+
+    public function test_local_model_uses_only_calculated_data_and_never_falls_back_to_openai(): void
+    {
+        config(['tarot.provider' => 'ollama', 'tarot.openai.key' => 'fake', 'tarot.openai.bot_limit' => 0]);
+        $url = 'http://127.0.0.1:11434/api/generate';
+        Http::fake([$url => Http::sequence()->push([
+            'done' => true,
+            'response' => json_encode(['interpretation' => self::BODY, 'question' => self::QUESTION]),
+        ])->pushStatus(503)]);
+        $first = $this->interact('daily_card');
+        $this->assertStringContainsString(self::BODY, $first);
+        $this->assertSame($first, $this->interact('daily_card'));
+        $this->assertStringContainsString('недоступна', $this->interact('spread'));
+        $this->assertCalls(0);
+        $calls = Http::recorded(fn (Request $r) => $r->url() === $url);
+        $this->assertCount(2, $calls);
+        $request = $calls->first()[0];
+        $this->assertFalse($request->hasHeader('Authorization'));
+        $this->assertSame(['type' => 'Карта дня', 'result' => ['карта' => explode("\n", $first)[1]]],
+            json_decode($request['prompt'], true));
     }
 
     private function telegram(array $body)

@@ -41,18 +41,20 @@ class Interpreter
 
     public function explain(int $id, string $type, array $result, ?string $day = null): string
     {
-        if (! $this->allowed($type, $result) || ! config('tarot.openai.key') || ! config('tarot.openai.model')) {
+        $provider = config('tarot.provider');
+        if (! $this->allowed($type, $result) || ! in_array($provider, ['ollama', 'openai'], true)
+            || ! config("tarot.$provider.model") || ($provider === 'openai' && ! config('tarot.openai.key'))) {
             return self::ERROR;
         }
 
         try {
             $user = hash_hmac('sha256', (string) $id, config('app.key'));
-            $answer = Cache::lock("gpt:busy:$user", 30)->get(function () use ($user, $day, $type, $result) {
-                $key = "gpt:daily:$user:$day";
+            $answer = Cache::lock("gpt:busy:$user", 45)->get(function () use ($provider, $user, $day, $type, $result) {
+                $key = "$provider:daily:$user:$day";
                 if ($day !== null && ($cached = Cache::get($key)) !== null) {
                     return $cached;
                 }
-                if (! $this->reserve($user)) {
+                if ($provider === 'openai' && ! $this->reserve($user)) {
                     return 'Дневной лимит трактовок исчерпан.';
                 }
                 $text = $this->generate($type, $result);
@@ -90,6 +92,33 @@ class Interpreter
 
     private function generate(string $type, array $result): ?string
     {
+        $instructions = 'На русском языке предложи возможный смысл символов с учётом позиций. '
+                    .'В interpretation дай 2–4 коротких предложения с точками, в question один вопрос для самоанализа. '
+                    .'Не называй карты, животных и числа. Без предсказаний, обещаний событий, медицинских, юридических и финансовых советов.';
+        $input = json_encode(compact('type', 'result'), JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR);
+        $schema = [
+            'type' => 'object',
+            'properties' => ['interpretation' => ['type' => 'string'], 'question' => ['type' => 'string']],
+            'required' => ['interpretation', 'question'],
+            'additionalProperties' => false,
+        ];
+
+        if (config('tarot.provider') === 'ollama') {
+            $response = Http::withoutRedirecting()->connectTimeout(2)
+                ->timeout(max(1, min(35, config('tarot.ollama.timeout'))))
+                ->post('http://127.0.0.1:11434/api/generate', [
+                    'model' => config('tarot.ollama.model'),
+                    'system' => $instructions,
+                    'prompt' => $input,
+                    'stream' => false,
+                    'format' => $schema,
+                    'options' => ['num_ctx' => 2048, 'num_predict' => 220, 'temperature' => 0.4],
+                ]);
+
+            return $response->successful() && $response->json('done') === true
+                ? $this->validateText($response->json('response')) : null;
+        }
+
         $config = config('tarot.openai');
         $response = Http::withoutRedirecting()->withToken($config['key'])->connectTimeout(3)
             ->timeout(max(1, min(12, $config['timeout'])))
@@ -98,18 +127,11 @@ class Interpreter
                 'store' => false,
                 'tools' => [],
                 'max_output_tokens' => max(64, min(600, $config['max_tokens'])),
-                'instructions' => 'На русском языке предложи возможный смысл символов с учётом позиций. '
-                    .'В interpretation дай 2–4 коротких предложения с точками, в question один вопрос для самоанализа. '
-                    .'Не называй карты, животных и числа. Без предсказаний, обещаний событий, медицинских, юридических и финансовых советов.',
-                'input' => json_encode(compact('type', 'result'), JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR),
+                'instructions' => $instructions,
+                'input' => $input,
                 'text' => ['format' => [
                     'type' => 'json_schema', 'name' => 'reading', 'strict' => true,
-                    'schema' => [
-                        'type' => 'object',
-                        'properties' => ['interpretation' => ['type' => 'string'], 'question' => ['type' => 'string']],
-                        'required' => ['interpretation', 'question'],
-                        'additionalProperties' => false,
-                    ],
+                    'schema' => $schema,
                 ]],
             ]);
 
@@ -124,19 +146,25 @@ class Interpreter
             if (($part['type'] ?? null) !== 'output_text') {
                 return null;
             }
-            $data = json_decode($part['text'], true, flags: JSON_THROW_ON_ERROR);
-            $body = trim($data['interpretation'] ?? '');
-            $question = trim($data['question'] ?? '');
-            $text = $body."\n\n".$question;
-            if (mb_strlen($text) > 900 || ! preg_match('/^(?:[^.!?]+\.\s*){2,4}$/uD', $body)
-                || ! preg_match('/^[^.!?]+\?$/uD', $question) || $this->changesResult($text)
-                || preg_match('/\d|\b(?:будет|будут|случится|произойд[её]т|сбудется|гарантирую|предстоит|жд[её]т)\b/ui', $text)) {
-                return null;
-            }
 
-            return $text;
+            return $this->validateText($part['text']);
         }
 
         return null;
+    }
+
+    private function validateText(string $json): ?string
+    {
+        $data = json_decode($json, true, flags: JSON_THROW_ON_ERROR);
+        $body = trim($data['interpretation'] ?? '');
+        $question = trim($data['question'] ?? '');
+        $text = $body."\n\n".$question;
+        if (mb_strlen($text) > 900 || ! preg_match('/^(?:[^.!?]+\.\s*){2,4}$/uD', $body)
+            || ! preg_match('/^[^.!?]+\?$/uD', $question) || $this->changesResult($text)
+            || preg_match('/\d|\b(?:будет|будут|случится|произойд[её]т|сбудется|гарантирую|предстоит|жд[её]т)\b/ui', $text)) {
+            return null;
+        }
+
+        return $text;
     }
 }
