@@ -69,6 +69,7 @@ class DailyCard
 
         return [
             'id' => bin2hex(random_bytes(12)),
+            'created' => now()->format('U.u'),
             'date' => now($zone)->format('d.m.Y H:i'),
             'pair' => $pair,
             'cards' => $cards,

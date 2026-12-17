@@ -476,6 +476,90 @@ class TelegramWebhookTest extends TestCase
         }
     }
 
+    public function test_private_journal_notes_and_shared_answers_are_local(): void
+    {
+        $this->fakePositions();
+        $this->interact('spread');
+        $save = $this->button('save:');
+        $act = $this->button('act:');
+        $this->assertStringContainsString('пуст', $this->interact('journal'));
+        $this->interact($save);
+        $this->assertStringContainsString('Уже', $this->interact($save));
+        $open = $this->button('open:');
+        $this->interact($open);
+        $note = $this->button('note:');
+        $remove = $this->button('remove:');
+        $this->interact($note);
+        $this->assertStringContainsString('Секрет', $this->interact('Секрет', input: true));
+        $this->interact($note);
+        $this->interact('Личная мысль', input: true);
+        foreach ([$note, $open, $remove, $act] as $foreign) {
+            $this->assertStringContainsString('недоступ', $this->interact($foreign, 42));
+        }
+        $this->assertCount(1, $this->localCalls());
+        $answer = $this->interact($act);
+        $this->assertStringContainsString('Действие:', $answer);
+        $entry = $this->interact($open);
+        $this->assertStringContainsString($answer, $entry);
+        $this->assertStringContainsString('Личная мысль', $entry);
+        $this->assertStringNotContainsString('Секрет', $entry);
+        $this->assertSame($answer, $this->interact($this->button('act:')));
+        $this->interact($remove);
+        $this->assertStringContainsString('недоступна', $this->interact($open));
+        $this->assertStringContainsString('пуст', $this->interact('journal'));
+        $this->assertCount(2, $this->localCalls());
+        foreach ($this->localCalls() as [$request]) {
+            $payload = json_encode($request->data(), JSON_UNESCAPED_UNICODE);
+            foreach (['Секрет', 'Личная мысль', '987654321'] as $private) {
+                $this->assertStringNotContainsString($private, $payload);
+            }
+        }
+    }
+
+    public function test_pair_deletion_removes_saved_results_and_notes(): void
+    {
+        $this->fakePositions();
+        $this->interact($this->pair(true));
+        $next = $this->button('pair_new:');
+        $save = $this->button('save:');
+        $act = $this->button('act:');
+        $this->interact($act);
+        $this->interact($save);
+        $open = $this->button('open:');
+        $this->interact($next);
+        $delete = $this->button('pair_delete:');
+        $this->assertStringContainsString('Действие:', $this->interact($open));
+        $this->interact($this->button('note:'));
+        $this->interact('Личная мысль', input: true);
+        $this->interact($delete);
+        $this->assertSame([], Storage::disk('local')->allFiles());
+        foreach ([$save, $open, $act] as $key) {
+            $this->assertStringContainsString('недоступ', $this->interact($key));
+        }
+        $this->assertCount(3, $this->localCalls());
+        $payload = json_decode($this->localCalls()[1][0]['prompt'], true);
+        $this->assertSame([4, 7], $payload['числа жизненного пути']);
+        $this->assertSame(['позиции', 'числа жизненного пути', 'уточнение'], array_keys($payload));
+    }
+
+    public function test_journal_pages_order_by_result_date_without_model_calls(): void
+    {
+        $this->fakePositions();
+        for ($i = 0; $i < 6; $i++) {
+            $this->travel(1)->minute();
+            $this->interact('spread:'.sprintf('%016x', $i));
+            $this->interact($this->button('save:'));
+            $keys[] = $this->button('open:');
+        }
+        $this->assertStringContainsString('1 из 2', $this->interact('journal'));
+        $this->assertSame($keys[5], $this->button('open:'));
+        $this->interact($this->button('journal:2'));
+        $this->assertSame($keys[0], $this->button('open:'));
+        $this->travel(3)->days();
+        $this->assertStringContainsString('Вывод:', $this->interact($keys[0]));
+        $this->assertCount(6, $this->localCalls());
+    }
+
     private function telegram(array $body)
     {
         return $this->postJson(self::ENDPOINT, $body, [

@@ -19,6 +19,7 @@ class BotMenu
         'number' => 'Нумерология',
         'totem' => 'Тотем',
         'pair' => 'Прогноз для пары',
+        'journal' => 'Дневник',
         'profile' => 'Профиль',
     ];
 
@@ -37,6 +38,10 @@ class BotMenu
 
     private function send(int $id, string $text, array $buttons = self::MENU): void
     {
+        while (mb_strlen($text) > 4000) {
+            $this->telegram->sendMessage($id, mb_substr($text, 0, 4000));
+            $text = mb_substr($text, 4000);
+        }
         $rows = [];
         foreach ($buttons as $action => $label) {
             if ($action === 'spread' && config('tarot.provider') === 'ollama') {
@@ -88,6 +93,23 @@ class BotMenu
         $pending = $profile['pending'] ?? null;
         $cancel = ['menu' => 'Отмена'];
 
+        if (isset($profile['noteFor'])) {
+            $key = $profile['noteFor'];
+            unset($profile['noteFor']);
+            if ($input !== null && ! str_starts_with(trim($input), '/')) {
+                if (trim($input) === '' || mb_strlen($input) > 800) {
+                    $this->send($id, 'Введи заметку длиной от 1 до 800 символов.', $cancel);
+
+                    return;
+                }
+                if (isset($profile['journal'][$key])) {
+                    $profile['notes'][$key] = trim($input);
+                }
+                $input = null;
+                $action = 'open:'.$key;
+            }
+            $this->save($path, $profile);
+        }
         if (isset($profile['draft']) && $input !== null && ! str_starts_with(trim($input), '/')) {
             $this->pairInput($id, $path, $profile, trim($input));
 
@@ -165,6 +187,11 @@ class BotMenu
             return;
         }
 
+        if (preg_match('/^journal(?::(\d{1,6}))?$/D', $action, $page)) {
+            $this->journal($id, $profile, (int) ($page[1] ?? 1));
+
+            return;
+        }
         if (preg_match('/^spread:([a-f0-9]{16})$/D', $action, $match)) {
             $action = 'spread';
         }
@@ -177,7 +204,7 @@ class BotMenu
 
             return;
         }
-        if (preg_match('/^(act|focus):([a-f0-9]{24})$/D', $action, $parts)) {
+        if (preg_match('/^(act|focus|save|open|note|remove):([a-f0-9]{24})$/D', $action, $parts)) {
             $this->resultAction($id, $path, $profile, $parts[1], $parts[2]);
 
             return;
@@ -220,7 +247,7 @@ class BotMenu
         }
         $pair = $profile['pair'] ?? null;
         if ($pair && $action === 'pair_delete:'.$pair['key']) {
-            unset($profile['pair']);
+            $this->purgePair($profile);
             $this->save($path, $profile);
             $this->send($id, 'Пара и сохранённый прогноз удалены.');
 
@@ -283,6 +310,7 @@ class BotMenu
         if ($field === 'secondDate') {
             $draft['key'] = bin2hex(random_bytes(10));
             unset($profile['draft']);
+            $this->purgePair($profile);
             $profile['pair'] = $draft;
             $this->save($path, $profile);
             $this->showPair($id, $draft, false);
@@ -315,20 +343,37 @@ class BotMenu
         }
         $key = $result['id'];
 
-        return ["act:$key" => 'Что я могу сделать?', "focus:$key" => 'На что обратить внимание?'];
+        return ["act:$key" => 'Что я могу сделать?', "focus:$key" => 'На что обратить внимание?', "save:$key" => 'Сохранить в дневник'];
     }
 
     private function resultAction(int $id, string $path, array $profile, string $action, string $key): void
     {
         $current = ($profile['pair']['reading']['id'] ?? null) === $key;
         $cacheKey = $this->resultKey($path, $key);
-        $result = $current ? $profile['pair']['reading'] : Cache::get($cacheKey);
+        $entry = $profile['journal'][$key] ?? null;
+        if (in_array($action, ['open', 'note', 'remove'], true)) {
+            $this->entryAction($id, $path, $profile, $action, $key);
+
+            return;
+        }
+        $result = $entry ?? ($current ? $profile['pair']['reading'] : Cache::get($cacheKey));
         if (! $result) {
             $this->send($id, 'Расклад недоступен. Открой его из дневника или сделай новый.');
 
             return;
         }
 
+        if ($action === 'save') {
+            if (! $entry) {
+                $profile['journal'][$key] = $result;
+                $this->save($path, $profile);
+            }
+            $this->send($id, $entry ? 'Уже в дневнике.' : 'Сохранено в дневнике.', [
+                "open:$key" => 'Открыть запись', 'journal' => 'Дневник', 'menu' => 'Меню',
+            ]);
+
+            return;
+        }
         $answer = $result['answers'][$action] ?? null;
         if ($answer === null) {
             $answer = $this->interpreter->clarify($action, $result['cards'], $result['numbers']);
@@ -336,12 +381,100 @@ class BotMenu
                 $result['answers'][$action] = $answer;
                 if ($current) {
                     $profile['pair']['reading'] = $result;
-                    $this->save($path, $profile);
-                } else {
+                } elseif (! $result['pair'] && Cache::has($cacheKey)) {
                     Cache::put($cacheKey, $result, 172800);
+                }
+                if ($entry) {
+                    $profile['journal'][$key] = $result;
+                }
+                if ($current || $entry) {
+                    $this->save($path, $profile);
                 }
             }
         }
         $this->send($id, $answer ?? 'Уточнение недоступно. Нажми кнопку ещё раз.', $this->resultButtons($result) + ['menu' => 'Меню']);
+    }
+
+    private function purgePair(array &$profile): void
+    {
+        unset($profile['pair']);
+        foreach ($profile['journal'] ?? [] as $key => $entry) {
+            if ($entry['pair']) {
+                $this->forgetEntry($profile, $key);
+            }
+        }
+    }
+
+    private function forgetEntry(array &$profile, string $key): void
+    {
+        unset($profile['journal'][$key], $profile['notes'][$key]);
+        foreach (['journal', 'notes'] as $field) {
+            if (empty($profile[$field])) {
+                unset($profile[$field]);
+            }
+        }
+    }
+
+    private function journal(int $id, array $profile, int $page): void
+    {
+        $entries = $profile['journal'] ?? [];
+        if (! $entries) {
+            $this->send($id, 'Дневник пуст. Под раскладом нажми «Сохранить в дневник».');
+
+            return;
+        }
+        uasort($entries, fn ($a, $b) => $b['created'] <=> $a['created']);
+        $pages = (int) ceil(count($entries) / 5);
+        $page = max(1, min($page, $pages));
+        $buttons = [];
+        foreach (array_slice($entries, ($page - 1) * 5, 5, true) as $key => $entry) {
+            $buttons["open:$key"] = $entry['date'].' · '.($entry['pair'] ? 'Прогноз пары' : 'Три карты').' · '.reset($entry['cards']);
+        }
+        if ($page > 1) {
+            $buttons['journal:'.($page - 1)] = '← Новее';
+        }
+        if ($page < $pages) {
+            $buttons['journal:'.($page + 1)] = 'Старее →';
+        }
+        $this->send($id, "Дневник · $page из $pages", $buttons + ['menu' => 'Меню']);
+    }
+
+    private function entryAction(int $id, string $path, array $profile, string $action, string $key): void
+    {
+        $entry = $profile['journal'][$key] ?? null;
+        $back = ['journal' => 'Дневник', 'menu' => 'Меню'];
+        if (! $entry) {
+            $this->send($id, 'Запись недоступна.', $back);
+
+            return;
+        }
+        if ($action === 'remove') {
+            $this->forgetEntry($profile, $key);
+            $this->save($path, $profile);
+            $this->send($id, 'Запись удалена.', $back);
+
+            return;
+        }
+        if ($action === 'note') {
+            $profile['noteFor'] = $key;
+            $this->save($path, $profile);
+            $this->send($id, 'Пришли личную заметку до 800 символов.', ["open:$key" => 'Отмена']);
+
+            return;
+        }
+        $text = $entry['date']."\n".$entry['text'];
+        foreach ($entry['answers'] as $answer) {
+            $text .= "\n\n".$answer;
+        }
+        $note = $profile['notes'][$key] ?? null;
+        if ($note !== null) {
+            $text .= "\n\nЛичная заметка\n".$note;
+        }
+        $buttons = $this->resultButtons($entry);
+        unset($buttons["save:$key"]);
+        $this->send($id, $text, $buttons + [
+            "note:$key" => $note === null ? 'Добавить заметку' : 'Изменить заметку',
+            "remove:$key" => 'Удалить запись',
+        ] + $back);
     }
 }
