@@ -12,7 +12,7 @@ class BirthNumber
 
     public function __construct(private Interpreter $interpreter) {}
 
-    public function message(int $id, string $date, bool $totem): string
+    private function steps(string $date): array
     {
         $steps = [$date];
         $digits = str_replace('.', '', $date);
@@ -22,6 +22,20 @@ class BirthNumber
             $digits = (string) $number;
         } while ($number > 9);
 
+        return $steps;
+    }
+
+    public function lifePath(string $date): int
+    {
+        $steps = $this->steps($date);
+
+        return end($steps);
+    }
+
+    public function message(int $id, string $date, bool $totem): string
+    {
+        $steps = $this->steps($date);
+        $number = end($steps);
         if ($totem) {
             $animal = self::SYMBOLS[$number];
 

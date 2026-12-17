@@ -66,6 +66,9 @@ class DailyCard
     private function render(array $cards, ?array $parts, string $fallback, array $numbers = []): string
     {
         $text = count($cards) === 3 ? 'Расклад на три карты' : 'Общий прогноз для пары';
+        if ($parts && count($cards) === 6) {
+            $text .= "\nКармическая связь здесь — метафора повторяющихся тем. Будущее описано как один из возможных сценариев.";
+        }
         foreach ($cards as $position => $card) {
             $text .= "\n\n{$position}: {$card}";
             if ($position === 'Совместимость' && $numbers) {

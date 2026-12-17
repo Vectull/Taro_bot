@@ -98,8 +98,14 @@ class Interpreter
             'required' => $fields,
             'additionalProperties' => false,
         ];
+        if ($tokens > 320) {
+            foreach ($fields as $field) {
+                $schema['properties'][$field]['pattern'] = $field === 'Вопрос'
+                    ? '^[^.!?]{12,125}[?]$' : '^[^.!?]{12,125}[.]$';
+            }
+        }
         $response = Http::withoutRedirecting()->connectTimeout(2)
-            ->timeout(max(1, min(35, config('tarot.ollama.timeout'))))
+            ->timeout($tokens > 320 ? 40 : max(1, min(35, config('tarot.ollama.timeout'))))
             ->post('http://127.0.0.1:11434/api/generate', [
                 'model' => config('tarot.ollama.model'),
                 'system' => $system,
@@ -134,15 +140,21 @@ class Interpreter
         }
         $fields = [...array_keys($cards), 'Вывод', 'Вопрос'];
         $labels = $pair
-            ? ['Что сближает и чего не хватает', 'Где совпадают и расходятся ожидания', 'Что обсудить перед совместной работой', 'Как поддержать друг друга при напряжении', 'Какой урок повторяется метафорически', 'От каких действий зависит развитие отношений']
+            ? ['Близость', 'Ожидания', 'Договорённости', 'Поддержка', 'Повторяющийся урок', 'Возможное направление']
             : ['Суть ситуации', 'В чём препятствие', 'На чём сосредоточиться'];
+        if ($numbers) {
+            $labels[1] .= ' для чисел '.implode(' и ', $numbers);
+        }
+        foreach (array_values($cards) as $index => $card) {
+            $labels[$index] .= ' · '.explode('. ', $card, 2)[1];
+        }
         $labels = [...$labels, 'Вывод', 'Вопрос'];
-        $system = 'На русском языке объясни по порядку, что означает каждая карта в заданной позиции. '
-            .'В каждом поле одно короткое предложение до двенадцати слов. Пиши только смысл без названий и цифр. '
+        $system = 'Дай по порядку трактовки таро на русском, учитывая позицию каждой карты. '
+            .'Покажи смысл символа через конкретные действия одним коротким предложением. Не упоминай карты и цифры. '
             .'Вывод связывает карты, вопрос для размышления заканчивается знаком вопроса. Без обещаний и предсказаний.'
-            .($pair ? ' Учти числа в совместимости, если даны. Без процентов, утверждений о чувствах другого человека, прошлых жизнях, браке и расставании.' : '');
+            .($pair ? ' Что помогает и чего не хватает для близости. Сравни ожидания и назови точки согласия и различия. Договорённости о работе. Поддержка в споре. Урок как метафора. Направление зависит от действий. Без процентов, утверждений о чувствах другого человека, прошлых жизнях, браке и расставании.' : '');
         try {
-            $raw = $this->local(json_encode($input, JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR), $system, $labels, $pair ? 470 : 310);
+            $raw = $this->local(json_encode($input, JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR), $system, $labels, $pair ? 490 : 320);
             $parts = json_decode($raw ?? '', true, flags: JSON_THROW_ON_ERROR);
             if (! is_array($parts) || count($parts) !== count($fields)) {
                 return null;
@@ -151,14 +163,20 @@ class Interpreter
             foreach ($fields as $index => $field) {
                 $part = $parts[$labels[$index]] ?? null;
                 if (is_string($part)) {
+                    if ($numbers && $field === 'Совместимость') {
+                        foreach ($numbers as $number) {
+                            $part = preg_replace('/(?<!\\d)'.$number.'(?!\\d)/u', 'это число', $part);
+                        }
+                    }
                     foreach (isset($cards[$field]) ? [$cards[$field]] : $cards as $card) {
                         $name = explode('. ', $card, 2)[1];
                         $part = preg_replace('/^'.preg_quote($name, '/').'\\s*[-—:]\\s*/iu', '', trim($part));
-                        $part = preg_replace('/\\b'.preg_quote($name, '/').'\\b/u', 'Этот образ', $part);
+                        $part = preg_replace('/\\b'.preg_quote($name, '/').'\\b/iu', 'этот образ', $part);
                     }
+                    $part = preg_replace('/^этот образ/u', 'Этот образ', $part);
                 }
                 if (! is_string($part) || mb_strlen(trim($part)) < 12 || mb_strlen($part) > 320
-                    || preg_match('/[\d%\r\n]|процент|прошл\w* жизн|гарантир|точно будет|неизбеж|вы расстанетесь|вступите в брак|он[а]? (любит|чувствует)/iu', $part)
+                    || preg_match('/[\d%\r\n]|процент|прошл\w* жизн|гарантир|точно будет|неизбеж|вы расстанетесь|вступите в брак|\b(?:он[а]?|партн[её]р|второй человек) (?:точно |тайно )?(?:любит|чувствует|влюбл|скрывает|испытывает)|вы поженитесь|вас жд[её]т/iu', $part)
                     || $this->changesResult($part)
                     || ($field === 'Вопрос' ? ! preg_match('/^[^?]+\?$/uD', trim($part)) : str_contains($part, '?'))) {
                     return null;

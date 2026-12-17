@@ -309,7 +309,7 @@ class TelegramWebhookTest extends TestCase
                 $parts[$field] = match ($field) {
                     'Вывод' => 'Связь всех образов в выборе темпа.',
                     'Вопрос' => 'Какой темп мне подходит?',
-                    default => "Разбор темы «{$field}».",
+                    default => 'Разбор темы «'.explode(' для чисел', explode(' · ', $field)[0])[0].'».',
                 };
             }
 
@@ -333,10 +333,125 @@ class TelegramWebhookTest extends TestCase
         $cards = json_decode($request['prompt'], true)['позиции'];
         $this->assertSame(DailyCard::POSITIONS, array_column($cards, 'позиция'));
         foreach ($cards as $i => $item) {
-            $label = $request['format']['required'][$i];
+            $label = explode(' · ', $request['format']['required'][$i])[0];
             $this->assertStringContainsString($item['позиция'].': '.$item['карта']."\nРазбор темы «{$label}».", $text);
         }
         $this->assertStringContainsString("Вывод: Связь всех образов в выборе темпа.\n\nКакой темп мне подходит?", $text);
+    }
+
+    private function button(string $prefix): string
+    {
+        $message = Http::recorded(fn (Request $r) => str_ends_with($r->url(), '/sendMessage'))->last()[0];
+        foreach ($message['reply_markup']['inline_keyboard'] as $row) {
+            if (str_starts_with($row[0]['callback_data'], $prefix)) {
+                return $row[0]['callback_data'];
+            }
+        }
+        $this->fail("Missing button $prefix");
+    }
+
+    private function pair(bool $dates = false): string
+    {
+        $this->interact('pair');
+        $this->interact($this->button('pair_add'));
+        $this->interact($this->button($dates ? 'pair_self' : 'pair_two'));
+        $this->interact('Анастасия', input: true);
+        $this->interact('Алексей', input: true);
+        if ($dates) {
+            $this->assertStringContainsString('Проверь', $this->interact('31.02.1998', input: true));
+            $this->interact('15.07.1998', input: true);
+            $this->interact('01.01.2003', input: true);
+        } else {
+            $this->interact($this->button('pair_skip:'));
+            $this->interact($this->button('pair_skip:'));
+        }
+
+        return $this->button('pair_read:');
+    }
+
+    public function test_pair_without_dates_is_private_and_replays_do_not_regenerate(): void
+    {
+        $this->fakePositions();
+        $key = $this->pair();
+        $this->assertCount(0, $this->localCalls());
+        $text = $this->interact($key);
+        $this->assertSame($text, $this->interact($key));
+        $delete = $this->button('pair_delete:');
+        $update = ['update_id' => 930, 'callback_query' => [
+            'id' => 'retry', 'from' => ['id' => 987654321], 'data' => $key,
+            'message' => ['chat' => ['type' => 'private', 'id' => 987654321]],
+        ]];
+        $this->telegram($update)->assertOk();
+        $this->telegram($update)->assertOk();
+        $this->assertCount(1, $this->localCalls());
+        $request = $this->localCalls()[0][0];
+        $input = json_decode($request['prompt'], true);
+        $this->assertSame(['позиции'], array_keys($input));
+        $this->assertSame(DailyCard::PAIR, array_column($input['позиции'], 'позиция'));
+        $this->assertCount(6, array_unique(array_column($input['позиции'], 'карта')));
+        foreach ($input['позиции'] as $card) {
+            $this->assertStringContainsString($card['позиция'].': '.$card['карта']."\nРазбор темы", $text);
+        }
+        $this->assertStringContainsString('Вывод: Связь', $text);
+        $this->assertStringContainsString('Сохранённой пары нет', $this->interact($key, 42));
+        $this->interact($delete);
+        $this->assertSame([], Storage::disk('local')->allFiles());
+        $this->assertStringContainsString('Сохранённой пары нет', $this->interact($key));
+        $this->assertCount(1, $this->localCalls());
+    }
+
+    public function test_pair_numbers_are_calculated_locally_and_edit_invalidates_old_result(): void
+    {
+        $this->fakePositions();
+        $old = $this->pair(true);
+        $this->assertStringContainsString('Числа жизненного пути: 4 и 7', $this->interact($old));
+        $request = $this->localCalls()[0][0];
+        $prompt = json_decode($request['prompt'], true);
+        $this->assertSame([4, 7], $prompt['числа жизненного пути']);
+        foreach (['Анастасия', 'Алексей', '1998', '2003', '987654321'] as $secret) {
+            $this->assertStringNotContainsString($secret, json_encode($request->data(), JSON_UNESCAPED_UNICODE));
+        }
+        $new = $this->pair();
+        $this->assertNotSame($old, $new);
+        $this->assertStringNotContainsString('Вывод:', $this->interact($old));
+        $this->assertCount(1, $this->localCalls());
+        $this->interact($new);
+        $next = $this->button('pair_new:');
+        $this->interact($next);
+        $this->interact($next);
+        $this->assertCount(3, $this->localCalls());
+    }
+
+    public function test_pair_failure_returns_same_six_cards_without_text(): void
+    {
+        config(['tarot.provider' => 'ollama']);
+        Http::fake([self::LOCAL => Http::response([], 503)]);
+        $key = $this->pair();
+        $text = $this->interact($key);
+        $this->assertSame($text, $this->interact($key));
+        $this->assertCount(1, $this->localCalls());
+        $this->assertStringNotContainsString('Вывод:', $text);
+        $this->assertStringContainsString('недоступна', $text);
+        foreach (json_decode($this->localCalls()[0][0]['prompt'], true)['позиции'] as $card) {
+            $this->assertStringContainsString($card['позиция'].': '.$card['карта']."\n\n", $text);
+        }
+    }
+
+    public function test_substituted_card_is_rejected(): void
+    {
+        config(['tarot.provider' => 'ollama']);
+        Http::fake([self::LOCAL => function (Request $request) {
+            $fields = $request['format']['required'];
+            $parts = array_combine($fields, [
+                'Башня указывает на перемены.', 'Сомнения мешают начать.',
+                'Стоит уточнить цель.', 'Ясная цель помогает выбрать.', 'Что я хочу изменить?',
+            ]);
+
+            return Http::response(['done' => true, 'response' => json_encode($parts)]);
+        }]);
+        $cards = array_combine(DailyCard::POSITIONS, ['0. Шут', 'I. Маг', 'II. Верховная Жрица']);
+        $this->assertNull(app(Interpreter::class)->positions($cards));
+        $this->assertCount(1, $this->localCalls());
     }
 
     private function telegram(array $body)
