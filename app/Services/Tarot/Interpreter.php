@@ -90,6 +90,88 @@ class Interpreter
         });
     }
 
+    private function local(string $input, string $system, array $fields, int $tokens = 144): ?string
+    {
+        $schema = [
+            'type' => 'object',
+            'properties' => array_fill_keys($fields, ['type' => 'string']),
+            'required' => $fields,
+            'additionalProperties' => false,
+        ];
+        $response = Http::withoutRedirecting()->connectTimeout(2)
+            ->timeout(max(1, min(35, config('tarot.ollama.timeout'))))
+            ->post('http://127.0.0.1:11434/api/generate', [
+                'model' => config('tarot.ollama.model'),
+                'system' => $system,
+                'prompt' => $input,
+                'stream' => false,
+                'format' => $schema,
+                'keep_alive' => '20m',
+                'options' => ['num_ctx' => 1024, 'num_predict' => $tokens, 'temperature' => 0.2,
+                    'num_gpu' => config('tarot.ollama.gpu_layers'), 'num_thread' => 6],
+            ]);
+
+        return $response->successful() && $response->json('done') === true
+            ? $response->json('response') : null;
+    }
+
+    public function positions(array $cards, array $numbers = []): ?array
+    {
+        $pair = array_keys($cards) === DailyCard::PAIR;
+        if ((! $pair && array_keys($cards) !== DailyCard::POSITIONS)
+            || count(array_unique($cards)) !== count($cards)
+            || array_diff($cards, require resource_path('tarot/major_arcana.php'))
+            || ($numbers && (! $pair || count($numbers) !== 2 || ! array_is_list($numbers)
+                || count(array_filter($numbers, fn ($n) => is_int($n) && $n >= 1 && $n <= 9)) !== 2))) {
+            return null;
+        }
+        $input = ['позиции' => []];
+        foreach ($cards as $position => $card) {
+            $input['позиции'][] = ['позиция' => $position, 'карта' => $card];
+        }
+        if ($numbers) {
+            $input['числа жизненного пути'] = $numbers;
+        }
+        $fields = [...array_keys($cards), 'Вывод', 'Вопрос'];
+        $labels = $pair
+            ? ['Что сближает и чего не хватает', 'Где совпадают и расходятся ожидания', 'Что обсудить перед совместной работой', 'Как поддержать друг друга при напряжении', 'Какой урок повторяется метафорически', 'От каких действий зависит развитие отношений']
+            : ['Суть ситуации', 'В чём препятствие', 'На чём сосредоточиться'];
+        $labels = [...$labels, 'Вывод', 'Вопрос'];
+        $system = 'На русском языке объясни по порядку, что означает каждая карта в заданной позиции. '
+            .'В каждом поле одно короткое предложение до двенадцати слов. Пиши только смысл без названий и цифр. '
+            .'Вывод связывает карты, вопрос для размышления заканчивается знаком вопроса. Без обещаний и предсказаний.'
+            .($pair ? ' Учти числа в совместимости, если даны. Без процентов, утверждений о чувствах другого человека, прошлых жизнях, браке и расставании.' : '');
+        try {
+            $raw = $this->local(json_encode($input, JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR), $system, $labels, $pair ? 470 : 310);
+            $parts = json_decode($raw ?? '', true, flags: JSON_THROW_ON_ERROR);
+            if (! is_array($parts) || count($parts) !== count($fields)) {
+                return null;
+            }
+            $ordered = [];
+            foreach ($fields as $index => $field) {
+                $part = $parts[$labels[$index]] ?? null;
+                if (is_string($part)) {
+                    foreach (isset($cards[$field]) ? [$cards[$field]] : $cards as $card) {
+                        $name = explode('. ', $card, 2)[1];
+                        $part = preg_replace('/^'.preg_quote($name, '/').'\\s*[-—:]\\s*/iu', '', trim($part));
+                        $part = preg_replace('/\\b'.preg_quote($name, '/').'\\b/u', 'Этот образ', $part);
+                    }
+                }
+                if (! is_string($part) || mb_strlen(trim($part)) < 12 || mb_strlen($part) > 320
+                    || preg_match('/[\d%\r\n]|процент|прошл\w* жизн|гарантир|точно будет|неизбеж|вы расстанетесь|вступите в брак|он[а]? (любит|чувствует)/iu', $part)
+                    || $this->changesResult($part)
+                    || ($field === 'Вопрос' ? ! preg_match('/^[^?]+\?$/uD', trim($part)) : str_contains($part, '?'))) {
+                    return null;
+                }
+                $ordered[$field] = trim($part);
+            }
+
+            return count(array_unique($ordered)) === count($fields) ? $ordered : null;
+        } catch (Throwable) {
+            return null;
+        }
+    }
+
     private function generate(string $type, array $result): ?string
     {
         $instructions = 'На русском языке предложи возможный смысл символов с учётом позиций. '
@@ -105,26 +187,12 @@ class Interpreter
 
         if (config('tarot.provider') === 'ollama') {
             $fields = ['смысл', 'размышление', 'вопрос'];
-            $schema['properties'] = array_fill_keys($fields, ['type' => 'string']);
-            $schema['required'] = $fields;
-            $response = Http::withoutRedirecting()->connectTimeout(2)
-                ->timeout(max(1, min(35, config('tarot.ollama.timeout'))))
-                ->post('http://127.0.0.1:11434/api/generate', [
-                    'model' => config('tarot.ollama.model'),
-                    'system' => 'Ты пишешь по-русски для дневника. Объясни символику результата с учётом позиций. '
+            $raw = $this->local($input, 'Ты пишешь по-русски для дневника. Объясни символику результата с учётом позиций. '
                         .'Смысл — одно короткое предложение о теме символа. Размышление — одно предложение о том, как это проявляется в повседневной жизни. '
                         .'Вопрос — один конкретный вопрос для самоанализа от первого лица. Не повторяй названия и числа. '
-                        .'Без предсказаний, обещаний, медицинских, юридических и финансовых советов.',
-                    'prompt' => $input,
-                    'stream' => false,
-                    'format' => $schema,
-                    'keep_alive' => '20m',
-                    'options' => ['num_ctx' => 1024, 'num_predict' => 144, 'temperature' => 0.2,
-                        'num_gpu' => config('tarot.ollama.gpu_layers'), 'num_thread' => 6],
-                ]);
+                        .'Без предсказаний, обещаний, медицинских, юридических и финансовых советов.', $fields);
 
-            return $response->successful() && $response->json('done') === true
-                ? $this->validateText($response->json('response'), $result) : null;
+            return $raw === null ? null : $this->validateText($raw, $result);
         }
 
         $config = config('tarot.openai');

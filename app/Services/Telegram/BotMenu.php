@@ -35,6 +35,9 @@ class BotMenu
     {
         $rows = [];
         foreach ($buttons as $action => $label) {
+            if ($action === 'spread' && config('tarot.provider') === 'ollama') {
+                $action .= ':'.bin2hex(random_bytes(8));
+            }
             $rows[] = [['text' => $label, 'callback_data' => $action]];
         }
         $this->telegram->sendMessage($id, $text, ['reply_markup' => ['inline_keyboard' => $rows]]);
@@ -136,10 +139,13 @@ class BotMenu
             return;
         }
 
+        if (preg_match('/^spread:([a-f0-9]{16})$/D', $action, $match)) {
+            $action = 'spread';
+        }
         $message = match ($action) {
             'menu' => "Выбери раздел.\n".$notice,
             'daily_card' => $this->cards->messageFor($id, $zone)."\n\n".$notice,
-            'spread' => $this->cards->spread($id),
+            'spread' => $this->cards->spread($id, $match[1] ?? 'legacy'),
             'number', 'totem' => $this->numbers->message($id, $profile['birth'], $action === 'totem'),
             default => null,
         };

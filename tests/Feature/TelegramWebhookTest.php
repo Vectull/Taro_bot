@@ -2,6 +2,7 @@
 
 namespace Tests\Feature;
 
+use App\Services\Tarot\DailyCard;
 use App\Services\Tarot\Interpreter;
 use Illuminate\Http\Client\Request;
 use Illuminate\Support\Facades\Cache;
@@ -294,6 +295,48 @@ class TelegramWebhookTest extends TestCase
         $this->assertFalse($request->hasHeader('Authorization'));
         $this->assertSame(['type' => 'Карта дня', 'result' => ['карта' => explode("\n", $first)[1]]],
             json_decode($request['prompt'], true));
+    }
+
+    private const LOCAL = 'http://127.0.0.1:11434/api/generate';
+
+    private function fakePositions(): void
+    {
+        config(['tarot.provider' => 'ollama']);
+        Http::fake([self::LOCAL => function (Request $request) {
+            $fields = $request['format']['required'];
+            $parts = [];
+            foreach ($fields as $field) {
+                $parts[$field] = match ($field) {
+                    'Вывод' => 'Связь всех образов в выборе темпа.',
+                    'Вопрос' => 'Какой темп мне подходит?',
+                    default => "Разбор темы «{$field}».",
+                };
+            }
+
+            return Http::response(['done' => true, 'response' => json_encode($parts)]);
+        }]);
+    }
+
+    private function localCalls()
+    {
+        return Http::recorded(fn (Request $r) => $r->url() === self::LOCAL)->values();
+    }
+
+    public function test_position_reading_is_one_request_per_button(): void
+    {
+        $this->fakePositions();
+        $key = 'spread:0123456789abcdef';
+        $text = $this->interact($key);
+        $this->assertSame($text, $this->interact($key));
+        $this->assertCount(1, $this->localCalls());
+        $request = $this->localCalls()[0][0];
+        $cards = json_decode($request['prompt'], true)['позиции'];
+        $this->assertSame(DailyCard::POSITIONS, array_column($cards, 'позиция'));
+        foreach ($cards as $i => $item) {
+            $label = $request['format']['required'][$i];
+            $this->assertStringContainsString($item['позиция'].': '.$item['карта']."\nРазбор темы «{$label}».", $text);
+        }
+        $this->assertStringContainsString("Вывод: Связь всех образов в выборе темпа.\n\nКакой темп мне подходит?", $text);
     }
 
     private function telegram(array $body)
