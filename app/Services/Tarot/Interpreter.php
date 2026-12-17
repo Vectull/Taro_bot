@@ -157,6 +157,17 @@ class Interpreter
                 : 'Выдели один неочевидный нюанс связи карт и задай один вопрос для размышления.');
     }
 
+    public function personalYear(int $year, int $number): ?string
+    {
+        if ($year < 1000 || $year > 9999 || $number < 1 || $number > 9) {
+            return null;
+        }
+
+        return $this->shortAnswer(['тип' => 'Личный год', 'год' => $year, 'число' => $number],
+            ['Тема года', 'На что обратить внимание', 'Вопрос'],
+            'Объясни символическое значение числа личного года. Назови тему, один практический ориентир и задай вопрос для размышления.');
+    }
+
     private function shortAnswer(array $input, array $fields, string $instruction): ?string
     {
         try {

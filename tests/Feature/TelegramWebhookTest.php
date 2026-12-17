@@ -560,6 +560,51 @@ class TelegramWebhookTest extends TestCase
         $this->assertCount(6, $this->localCalls());
     }
 
+    public function test_year_requires_birth_and_defaults_to_local_year(): void
+    {
+        $this->fakePositions();
+        $this->travelTo(now('UTC')->setDate(2026, 12, 31)->setTime(16, 0));
+        $this->interact('number');
+        $this->assertStringContainsString('профиле', $this->interact($this->button('years')));
+        $this->interact('birth');
+        $this->interact('15.07.1998', input: true);
+        $this->assertStringContainsString('2026', $this->interact('years'));
+        $this->interact('zone');
+        $this->interact('Asia/Vladivostok', input: true);
+        $this->assertStringContainsString('2027', $this->interact('years'));
+        $this->assertCount(0, $this->localCalls());
+        $text = $this->interact($this->button('years:2027'));
+        $this->assertStringContainsString('1+5+0+7+2+0+2+7 = 24 → 6', $text);
+        $this->assertStringContainsString('Тема года:', $text);
+        $this->assertStringContainsString('На что обратить внимание:', $text);
+        $this->assertStringContainsString('Вопрос:', $text);
+        $this->interact('birth');
+        $this->interact('15.07.1980', input: true);
+        $this->assertSame($text, $this->interact('years:2027'));
+        $this->interact('years:input');
+        $this->interact('случайный текст', input: true);
+        $this->assertSame($text, $this->interact('2027', input: true));
+        $this->assertCount(1, $this->localCalls());
+        $request = $this->localCalls()[0][0];
+        $this->assertSame(['тип' => 'Личный год', 'год' => 2027, 'число' => 6], json_decode($request['prompt'], true));
+        foreach (['1998', '1980', 'Vladivostok', '987654321', 'случайный текст'] as $private) {
+            $this->assertStringNotContainsString($private, json_encode($request->data(), JSON_UNESCAPED_UNICODE));
+        }
+    }
+
+    public function test_failed_year_keeps_the_calculation_and_can_be_retried(): void
+    {
+        config(['tarot.provider' => 'ollama']);
+        Http::fake([self::LOCAL => Http::sequence()->pushStatus(503)->push([
+            'done' => true, 'response' => json_encode(['Тема года' => 'Внимание к планам', 'На что обратить внимание' => 'Выбор задач', 'Вопрос' => 'Что сейчас важно?']),
+        ])]);
+        $this->interact('birth');
+        $this->interact('15.07.1998', input: true);
+        $this->assertSame("Личный год · 2027\n1+5+0+7+2+0+2+7 = 24 → 6\n\nТрактовка сейчас недоступна.", $this->interact('years:2027'));
+        $this->assertStringContainsString('Что сейчас важно?', $this->interact('years:2027'));
+        $this->assertCount(2, $this->localCalls());
+    }
+
     private function telegram(array $body)
     {
         return $this->postJson(self::ENDPOINT, $body, [

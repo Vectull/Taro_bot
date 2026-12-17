@@ -32,6 +32,21 @@ class BirthNumber
         return end($steps);
     }
 
+    public function personalYear(string $birth, int $year, array &$answers): string
+    {
+        $digits = str_replace('.', '', substr($birth, 0, 5)).$year;
+        $steps = $this->steps($digits);
+        $number = end($steps);
+        $key = "$year-$number";
+        $text = "Личный год · $year\n".implode('+', str_split($digits)).' = '.implode(' → ', array_slice($steps, 1));
+        $answer = $answers[$key] ?? $this->interpreter->personalYear($year, $number);
+        if ($answer !== null) {
+            $answers[$key] = $answer;
+        }
+
+        return $text."\n\n".($answer ?? 'Трактовка сейчас недоступна.');
+    }
+
     public function message(int $id, string $date, bool $totem): string
     {
         $steps = $this->steps($date);

@@ -130,6 +130,13 @@ class BotMenu
             $value = trim($input);
             if (preg_match('/^\/start(?:@[a-z0-9_]+)?(?:\s|$)/i', $value)) {
                 $action = 'menu';
+            } elseif ($pending === 'year_input') {
+                if (! preg_match('/^[1-9]\d{3}$/D', $value)) {
+                    $this->send($id, 'Укажи год четырьмя цифрами.', $cancel);
+
+                    return;
+                }
+                $action = 'years:'.$value;
             } elseif (! $pending || $value === '' || str_starts_with($value, '/')) {
                 if (! str_starts_with($value, '/')) {
                     $this->send($id, 'Выбери раздел в меню.');
@@ -148,7 +155,7 @@ class BotMenu
                     unset($profile['pending']);
                     $this->save($path, $profile);
                     $this->send($id, 'Дата сохранена. Нажми кнопку для разбора.', [
-                        $pending => self::MENU[$pending], 'menu' => 'Меню',
+                        $pending => self::MENU[$pending], ...($pending === 'number' ? ['years' => 'Личный год'] : []), 'menu' => 'Меню',
                     ]);
 
                     return;
@@ -164,7 +171,15 @@ class BotMenu
 
             return;
         }
+        if (preg_match('/^years(?::([1-9]\d{3}|choose|input))?$/D', $action, $year)) {
+            $this->yearMenu($id, $path, $profile, $year[1] ?? null);
+
+            return;
+        }
         if (isset(self::INPUTS[$action]) || (in_array($action, ['number', 'totem'], true) && ! isset($profile['birth']))) {
+            if ($action === 'number') {
+                $cancel = ['years' => 'Личный год'] + $cancel;
+            }
             $profile['pending'] = $action;
             $this->save($path, $profile);
             $this->send($id, (self::INPUTS[$action] ?? self::INPUTS['birth']).' Данные сохранятся в профиле.', $cancel);
@@ -216,7 +231,7 @@ class BotMenu
             default => null,
         };
         if ($message !== null) {
-            $this->send($id, $message);
+            $this->send($id, $message, $action === 'number' ? ['years' => 'Личный год'] + self::MENU : self::MENU);
         }
     }
 
@@ -476,5 +491,42 @@ class BotMenu
             "note:$key" => $note === null ? 'Добавить заметку' : 'Изменить заметку',
             "remove:$key" => 'Удалить запись',
         ] + $back);
+    }
+
+    private function yearMenu(int $id, string $path, array $profile, ?string $choice): void
+    {
+        $current = now($profile['zone'] ?? config('tarot.timezone'))->year;
+        if (! isset($profile['birth'])) {
+            $this->save($path, $profile);
+            $this->send($id, 'Для расчёта личного года укажи дату рождения в профиле.', [
+                'profile' => 'Профиль', 'birth' => 'Указать дату рождения', 'menu' => 'Меню',
+            ]);
+
+            return;
+        }
+        if ($choice === 'input') {
+            $profile['pending'] = 'year_input';
+            $this->save($path, $profile);
+            $this->send($id, 'Введи год четырьмя цифрами.', ['years' => 'Отмена']);
+
+            return;
+        }
+        $year = $choice === null || $choice === 'choose' ? $current : (int) $choice;
+        $buttons = ["years:$year" => "Рассчитать · $year"];
+        if ($year > 1000) {
+            $buttons['years:'.($year - 1)] = '← '.($year - 1);
+        }
+        if ($year < 9999) {
+            $buttons['years:'.($year + 1)] = ($year + 1).' →';
+        }
+        $buttons += ['years:input' => 'Другой год', 'menu' => 'Меню'];
+        if ($choice === null || $choice === 'choose') {
+            $text = "Личный год · выбери год. Текущий год — $current.";
+        } else {
+            $profile['years'] ??= [];
+            $text = $this->numbers->personalYear($profile['birth'], $year, $profile['years']);
+        }
+        $this->save($path, $profile);
+        $this->send($id, $text, $buttons);
     }
 }
