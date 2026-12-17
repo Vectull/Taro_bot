@@ -34,19 +34,22 @@ class DailyCard
             .$this->interpreter->explain($userId, 'Карта дня', ['карта' => $name], $day->toDateString());
     }
 
-    public function spread(int $userId, string $ticket = 'legacy'): string
+    public function spread(int $userId, string $ticket, string $zone): array
     {
-        if (config('tarot.provider') === 'openai') {
-            $cards = $this->draw(self::POSITIONS);
-
-            return $this->render($cards, null, $this->interpreter->explain($userId, 'Расклад на три карты', $cards));
+        $key = 'spread:'.hash_hmac('sha256', "$userId:$ticket", config('app.key'));
+        $cached = Cache::get($key);
+        if (is_array($cached)) {
+            return $cached;
+        }
+        if (is_string($cached)) {
+            return ['text' => $cached];
+        }
+        $result = $this->reading(false, [], $zone, $userId);
+        if (config('tarot.provider') === 'ollama') {
+            Cache::put($key, $result, $ticket === 'legacy' ? 60 : 172800);
         }
 
-        $key = 'spread:'.hash_hmac('sha256', "$userId:$ticket", config('app.key'));
-
-        return Cache::lock($key.':busy', 60)->get(fn () => Cache::remember(
-            $key, $ticket === 'legacy' ? 60 : 172800, fn () => $this->reading(false)
-        )) ?: 'Расклад уже готовится.';
+        return $result;
     }
 
     private function draw(array $positions): array
@@ -56,11 +59,23 @@ class DailyCard
         return array_combine($positions, array_slice($cards, 0, count($positions)));
     }
 
-    public function reading(bool $pair, array $numbers = []): string
+    public function reading(bool $pair, array $numbers, string $zone, ?int $userId = null): array
     {
         $cards = $this->draw($pair ? self::PAIR : self::POSITIONS);
 
-        return $this->render($cards, $this->interpreter->positions($cards, $numbers), 'Трактовка сейчас недоступна.', $numbers);
+        $remote = ! $pair && config('tarot.provider') === 'openai';
+        $parts = $remote ? null : $this->interpreter->positions($cards, $numbers);
+        $fallback = $remote ? $this->interpreter->explain($userId, 'Расклад на три карты', $cards) : 'Трактовка сейчас недоступна.';
+
+        return [
+            'id' => bin2hex(random_bytes(12)),
+            'date' => now($zone)->format('d.m.Y H:i'),
+            'pair' => $pair,
+            'cards' => $cards,
+            'numbers' => $numbers,
+            'text' => $this->render($cards, $parts, $fallback, $numbers),
+            'answers' => [],
+        ];
     }
 
     private function render(array $cards, ?array $parts, string $fallback, array $numbers = []): string

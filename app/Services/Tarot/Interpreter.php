@@ -121,7 +121,7 @@ class Interpreter
             ? $response->json('response') : null;
     }
 
-    public function positions(array $cards, array $numbers = []): ?array
+    private function positionInput(array $cards, array $numbers): ?array
     {
         $pair = array_keys($cards) === DailyCard::PAIR;
         if ((! $pair && array_keys($cards) !== DailyCard::POSITIONS)
@@ -138,6 +138,60 @@ class Interpreter
         if ($numbers) {
             $input['числа жизненного пути'] = $numbers;
         }
+
+        return $input;
+    }
+
+    public function clarify(string $kind, array $cards, array $numbers): ?string
+    {
+        $input = $this->positionInput($cards, $numbers);
+        if (! $input || ! in_array($kind, ['act', 'focus'], true)) {
+            return null;
+        }
+        $action = $kind === 'act';
+        $input['уточнение'] = $action ? 'Что я могу сделать?' : 'На что обратить внимание?';
+
+        return $this->shortAnswer($input,
+            $action ? ['Действие'] : ['Нюанс', 'Вопрос'],
+            $action ? 'Предложи одно конкретное действие, которое я могу выполнить самостоятельно на основе этих карт.'
+                : 'Выдели один неочевидный нюанс связи карт и задай один вопрос для размышления.');
+    }
+
+    private function shortAnswer(array $input, array $fields, string $instruction): ?string
+    {
+        try {
+            $raw = $this->local(json_encode($input, JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR),
+                $instruction.' По-русски, одно короткое предложение в каждом поле. Не называй карты, числа и даты. Без предсказаний, обещаний и утверждений о чужих чувствах.',
+                $fields, 200);
+            $parts = json_decode($raw ?? '', true, flags: JSON_THROW_ON_ERROR);
+            $lines = [];
+            foreach ($fields as $field) {
+                $part = $parts[$field] ?? null;
+                if (! is_string($part)) {
+                    return null;
+                }
+                $part = trim($part);
+                if (mb_strlen($part) < 5 || mb_strlen($part) > 240
+                    || preg_match('/[\d%\r\n]|гарантир|обязательно произойд|неизбеж|точно будет|вас жд[её]т|(?:он[а]?|партн[её]р|другой человек) (?:точно |тайно )?(?:любит|чувствует|влюбл|скрывает|испытывает)/iu', $part)
+                    || ($field === 'Вопрос' ? ! preg_match('/^[^?]+\?$/uD', $part) : str_contains($part, '?'))) {
+                    return null;
+                }
+                $lines[] = $field.': '.$part;
+            }
+
+            return implode("\n", $lines);
+        } catch (Throwable) {
+            return null;
+        }
+    }
+
+    public function positions(array $cards, array $numbers = []): ?array
+    {
+        $input = $this->positionInput($cards, $numbers);
+        if (! $input) {
+            return null;
+        }
+        $pair = array_keys($cards) === DailyCard::PAIR;
         $fields = [...array_keys($cards), 'Вывод', 'Вопрос'];
         $labels = $pair
             ? ['Близость', 'Ожидания', 'Договорённости', 'Поддержка', 'Повторяющийся урок', 'Возможное направление']

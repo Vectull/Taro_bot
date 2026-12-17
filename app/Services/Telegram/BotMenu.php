@@ -4,6 +4,7 @@ namespace App\Services\Telegram;
 
 use App\Services\Tarot\BirthNumber;
 use App\Services\Tarot\DailyCard;
+use App\Services\Tarot\Interpreter;
 use DateTimeImmutable;
 use DateTimeZone;
 use Illuminate\Support\Facades\Cache;
@@ -31,6 +32,7 @@ class BotMenu
         private TelegramClient $telegram,
         private DailyCard $cards,
         private BirthNumber $numbers,
+        private Interpreter $interpreter,
     ) {}
 
     private function send(int $id, string $text, array $buttons = self::MENU): void
@@ -166,10 +168,23 @@ class BotMenu
         if (preg_match('/^spread:([a-f0-9]{16})$/D', $action, $match)) {
             $action = 'spread';
         }
+        if ($action === 'spread') {
+            $result = $this->cards->spread($id, $match[1] ?? 'legacy', $zone ?? config('tarot.timezone'));
+            if (isset($result['id'])) {
+                Cache::add($this->resultKey($path, $result['id']), $result, 172800);
+            }
+            $this->send($id, $result['text'], $this->resultButtons($result) + self::MENU);
+
+            return;
+        }
+        if (preg_match('/^(act|focus):([a-f0-9]{24})$/D', $action, $parts)) {
+            $this->resultAction($id, $path, $profile, $parts[1], $parts[2]);
+
+            return;
+        }
         $message = match ($action) {
             'menu' => "Выбери раздел.\n".$notice,
             'daily_card' => $this->cards->messageFor($id, $zone)."\n\n".$notice,
-            'spread' => $this->cards->spread($id, $match[1] ?? 'legacy'),
             'number', 'totem' => $this->numbers->message($id, $profile['birth'], $action === 'totem'),
             default => null,
         };
@@ -228,7 +243,7 @@ class BotMenu
             if ($pair['firstDate'] && $pair['secondDate']) {
                 $numbers = [$this->numbers->lifePath($pair['firstDate']), $this->numbers->lifePath($pair['secondDate'])];
             }
-            $pair['reading'] = $this->cards->reading(true, $numbers);
+            $pair['reading'] = $this->cards->reading(true, $numbers, $profile['zone'] ?? config('tarot.timezone'));
         }
         $profile['pair'] = $pair;
         $this->save($path, $profile);
@@ -242,7 +257,11 @@ class BotMenu
         if (isset($pair['reading'])) {
             $buttons['pair_new:'.$pair['key']] = 'Новый расклад';
         }
-        $this->send($id, $names."\n\n".($reading ? $pair['reading'] : 'Пара сохранена.'), $buttons + [
+        $result = $pair['reading'] ?? null;
+        if ($reading && is_array($result)) {
+            $buttons = $this->resultButtons($result) + $buttons;
+        }
+        $this->send($id, $names."\n\n".($reading ? ($result['text'] ?? $result) : 'Пара сохранена.'), $buttons + [
             'pair_add' => 'Изменить пару', 'pair_delete:'.$pair['key'] => 'Удалить пару', 'menu' => 'Меню',
         ]);
     }
@@ -282,5 +301,47 @@ class BotMenu
         $profile['draft'] = $draft;
         $this->save($path, $profile);
         $this->send($id, $text, $buttons);
+    }
+
+    private function resultKey(string $path, string $key): string
+    {
+        return "result:$path:$key";
+    }
+
+    private function resultButtons(array $result): array
+    {
+        if (! isset($result['id'])) {
+            return [];
+        }
+        $key = $result['id'];
+
+        return ["act:$key" => 'Что я могу сделать?', "focus:$key" => 'На что обратить внимание?'];
+    }
+
+    private function resultAction(int $id, string $path, array $profile, string $action, string $key): void
+    {
+        $current = ($profile['pair']['reading']['id'] ?? null) === $key;
+        $cacheKey = $this->resultKey($path, $key);
+        $result = $current ? $profile['pair']['reading'] : Cache::get($cacheKey);
+        if (! $result) {
+            $this->send($id, 'Расклад недоступен. Открой его из дневника или сделай новый.');
+
+            return;
+        }
+
+        $answer = $result['answers'][$action] ?? null;
+        if ($answer === null) {
+            $answer = $this->interpreter->clarify($action, $result['cards'], $result['numbers']);
+            if ($answer !== null) {
+                $result['answers'][$action] = $answer;
+                if ($current) {
+                    $profile['pair']['reading'] = $result;
+                    $this->save($path, $profile);
+                } else {
+                    Cache::put($cacheKey, $result, 172800);
+                }
+            }
+        }
+        $this->send($id, $answer ?? 'Уточнение недоступно. Нажми кнопку ещё раз.', $this->resultButtons($result) + ['menu' => 'Меню']);
     }
 }

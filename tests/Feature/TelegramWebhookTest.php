@@ -454,6 +454,28 @@ class TelegramWebhookTest extends TestCase
         $this->assertCount(1, $this->localCalls());
     }
 
+    public function test_clarifications_reuse_the_same_positions_and_retry_only_failure(): void
+    {
+        config(['tarot.provider' => 'ollama']);
+        $answer = fn ($fields) => ['done' => true, 'response' => json_encode($fields)];
+        Http::fake([self::LOCAL => Http::sequence()->pushStatus(503)->pushStatus(503)
+            ->push($answer(['Действие' => 'Запиши, что зависит от тебя.']))
+            ->push($answer(['Нюанс' => 'Важна пауза перед выбором.', 'Вопрос' => 'Что можно отложить?']))]);
+        $this->interact('spread');
+        $act = $this->button('act:');
+        $focus = $this->button('focus:');
+        $this->assertStringContainsString('ещё раз', $this->interact($act));
+        $this->assertStringContainsString('Запиши', $this->interact($act));
+        $this->assertStringContainsString('Запиши', $this->interact($act));
+        $this->assertStringContainsString('Что можно', $this->interact($focus));
+        $this->assertStringContainsString('Важна пауза', $this->interact($focus));
+        $this->assertCount(4, $this->localCalls());
+        $original = json_decode($this->localCalls()[0][0]['prompt'], true);
+        foreach ($this->localCalls() as [$request]) {
+            $this->assertSame($original['позиции'], json_decode($request['prompt'], true)['позиции']);
+        }
+    }
+
     private function telegram(array $body)
     {
         return $this->postJson(self::ENDPOINT, $body, [
