@@ -605,6 +605,21 @@ class TelegramWebhookTest extends TestCase
         $this->assertCount(2, $this->localCalls());
     }
 
+    public function test_incomplete_follow_up_is_not_saved(): void
+    {
+        config(['tarot.provider' => 'ollama']);
+        $reply = fn ($nuance) => ['done' => true, 'response' => json_encode([
+            'Нюанс' => $nuance, 'Вопрос' => 'Где можно замедлиться?',
+        ])];
+        Http::fake([self::LOCAL => Http::sequence()->pushStatus(503)
+            ->push($reply('Карта'))->push($reply('Спешка мешает услышать собеседника.'))]);
+        $this->interact('spread');
+        $focus = $this->button('focus:');
+        $this->assertStringContainsString('ещё раз', $this->interact($focus));
+        $this->assertStringContainsString('Спешка', $this->interact($focus));
+        $this->assertCount(3, $this->localCalls());
+    }
+
     private function telegram(array $body)
     {
         return $this->postJson(self::ENDPOINT, $body, [
