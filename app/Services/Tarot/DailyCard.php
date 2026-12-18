@@ -2,7 +2,6 @@
 
 namespace App\Services\Tarot;
 
-use Illuminate\Support\Facades\Cache;
 use Random\Randomizer;
 use RuntimeException;
 
@@ -34,22 +33,9 @@ class DailyCard
             .$this->interpreter->explain($userId, 'Карта дня', ['карта' => $name], $day->toDateString());
     }
 
-    public function spread(int $userId, string $ticket, string $zone): array
+    public function deal(): array
     {
-        $key = 'spread:'.hash_hmac('sha256', "$userId:$ticket", config('app.key'));
-        $cached = Cache::get($key);
-        if (is_array($cached)) {
-            return $cached;
-        }
-        if (is_string($cached)) {
-            return ['text' => $cached];
-        }
-        $result = $this->reading(false, [], $zone, $userId);
-        if (in_array(config('tarot.provider'), ['ollama', 'cloud'], true)) {
-            Cache::put($key, $result, $ticket === 'legacy' ? 60 : 172800);
-        }
-
-        return $result;
+        return $this->draw(range(1, 6));
     }
 
     private function draw(array $positions): array
@@ -59,9 +45,23 @@ class DailyCard
         return array_combine($positions, array_slice($cards, 0, count($positions)));
     }
 
-    public function reading(bool $pair, array $numbers, string $zone, ?int $userId = null): array
+    public function pairReading(array $numbers, string $zone): array
     {
-        $cards = $this->draw($pair ? self::PAIR : self::POSITIONS);
+        return $this->reading($this->draw(self::PAIR), $numbers, $zone);
+    }
+
+    public function selectedReading(array $cards, string $zone, int $userId): array
+    {
+        if (array_keys($cards) !== self::POSITIONS || count(array_unique($cards)) !== 3 || array_diff($cards, $this->cards)) {
+            throw new \InvalidArgumentException('Invalid spread');
+        }
+
+        return $this->reading($cards, [], $zone, $userId);
+    }
+
+    private function reading(array $cards, array $numbers, string $zone, ?int $userId = null): array
+    {
+        $pair = array_keys($cards) === self::PAIR;
 
         $remote = ! $pair && config('tarot.provider') === 'openai';
         $parts = $remote ? null : $this->interpreter->positions($cards, $numbers);
@@ -71,6 +71,7 @@ class DailyCard
             'id' => bin2hex(random_bytes(12)),
             'created' => now()->format('U.u'),
             'date' => now($zone)->format('d.m.Y H:i'),
+            'interpreted' => $remote ? ! in_array($fallback, ['Трактовка сейчас недоступна.', 'Дневной лимит трактовок исчерпан.'], true) : $parts !== null,
             'pair' => $pair,
             'cards' => $cards,
             'numbers' => $numbers,

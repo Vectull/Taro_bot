@@ -7,6 +7,7 @@ use App\Services\Tarot\DailyCard;
 use App\Services\Tarot\Interpreter;
 use DateTimeImmutable;
 use DateTimeZone;
+use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Crypt;
 use Illuminate\Support\Facades\Storage;
@@ -34,6 +35,7 @@ class BotMenu
         private DailyCard $cards,
         private BirthNumber $numbers,
         private Interpreter $interpreter,
+        private Request $request,
     ) {}
 
     private function send(int $id, string $text, array $buttons = self::MENU): void
@@ -42,14 +44,20 @@ class BotMenu
             $this->telegram->sendMessage($id, mb_substr($text, 0, 4000));
             $text = mb_substr($text, 4000);
         }
+        $this->telegram->sendMessage($id, $text, ['reply_markup' => ['inline_keyboard' => $this->rows($buttons)]]);
+    }
+
+    private function rows(array $buttons): array
+    {
         $rows = [];
         foreach ($buttons as $action => $label) {
-            if ($action === 'spread' && in_array(config('tarot.provider'), ['ollama', 'cloud'], true)) {
+            if ($action === 'spread') {
                 $action .= ':'.bin2hex(random_bytes(8));
             }
             $rows[] = [['text' => $label, 'callback_data' => $action]];
         }
-        $this->telegram->sendMessage($id, $text, ['reply_markup' => ['inline_keyboard' => $rows]]);
+
+        return $rows;
     }
 
     private function save(string $path, array $profile): void
@@ -90,6 +98,14 @@ class BotMenu
     {
         $stored = Storage::disk('local')->get($path);
         $profile = $stored === null ? [] : json_decode(Crypt::decryptString($stored), true, flags: JSON_THROW_ON_ERROR);
+        if (str_starts_with($action, 'hand:')) {
+            $message = $this->request->input('callback_query.message.message_id');
+            if (is_int($message) && $message > 0) {
+                $this->hand($id, $message, $path, $action, $profile['zone'] ?? config('tarot.timezone'));
+            }
+
+            return;
+        }
         $pending = $profile['pending'] ?? null;
         $cancel = ['menu' => 'Отмена'];
 
@@ -166,6 +182,7 @@ class BotMenu
 
         unset($profile['pending']);
         if ($action === 'delete') {
+            Cache::forget("hand:$path");
             $this->save($path, []);
             $this->send($id, 'Профиль удалён. Карта дня считается по Москве.');
 
@@ -207,15 +224,14 @@ class BotMenu
 
             return;
         }
-        if (preg_match('/^spread:([a-f0-9]{16})$/D', $action, $match)) {
-            $action = 'spread';
-        }
-        if ($action === 'spread') {
-            $result = $this->cards->spread($id, $match[1] ?? 'legacy', $zone ?? config('tarot.timezone'));
-            if (isset($result['id'])) {
-                Cache::add($this->resultKey($path, $result['id']), $result, 172800);
+        if ($action === 'spread' || preg_match('/^spread:[a-f0-9]{16}$/D', $action)) {
+            if ($action !== 'spread' && ! Cache::add("started:$path:$action", true, 172800)) {
+                return;
             }
-            $this->send($id, $result['text'], $this->resultButtons($result) + self::MENU);
+            $token = bin2hex(random_bytes(10));
+            Cache::put("hand:$path", ['token' => $token, 'expires' => now()->addHours(48)->timestamp,
+                'stage' => 'theme', 'picked' => []], 604800);
+            $this->send($id, 'Расклад на три карты · выбери тему', ["hand:$token:theme" => 'Ситуация', 'menu' => 'Меню']);
 
             return;
         }
@@ -285,7 +301,7 @@ class BotMenu
             if ($pair['firstDate'] && $pair['secondDate']) {
                 $numbers = [$this->numbers->lifePath($pair['firstDate']), $this->numbers->lifePath($pair['secondDate'])];
             }
-            $pair['reading'] = $this->cards->reading(true, $numbers, $profile['zone'] ?? config('tarot.timezone'));
+            $pair['reading'] = $this->cards->pairReading($numbers, $profile['zone'] ?? config('tarot.timezone'));
         }
         $profile['pair'] = $pair;
         $this->save($path, $profile);
@@ -528,5 +544,90 @@ class BotMenu
         }
         $this->save($path, $profile);
         $this->send($id, $text, $buttons);
+    }
+
+    // Called inside the same per-owner lock as diary and profile changes.
+    private function hand(int $id, int $message, string $path, string $action, string $zone): void
+    {
+        if (! preg_match('/^hand:([a-f0-9]{20}):(theme|open|[1-6]|retry-[a-f0-9]{12})$/D', $action, $match)) {
+            return;
+        }
+        [, $token, $move] = $match;
+        $key = "hand:$path";
+        $hand = Cache::get($key);
+        if (($hand['token'] ?? null) !== $token || ($hand['message'] ?? $message) !== $message) {
+            return;
+        }
+        if ($hand['stage'] === 'done' && empty($hand['dirty'])) {
+            return;
+        }
+        if ($hand['expires'] <= now()->timestamp) {
+            $this->telegram->editMessage($id, $message, 'Срок расклада истёк. Начни новый.', $this->rows(['spread' => 'Новый расклад', 'menu' => 'Меню']));
+            Cache::forget($key);
+
+            return;
+        }
+        if ($move === 'theme' && $hand['stage'] === 'theme') {
+            $hand['message'] = $message;
+            $hand['stage'] = 'ready';
+            $this->telegram->editMessage($id, $message, "Тема · Ситуация\n\n".implode("\n", DailyCard::POSITIONS),
+                $this->rows(["hand:$token:open" => 'Открыть расклад', 'menu' => 'Меню']));
+            Cache::put($key, $hand, 604800);
+
+            return;
+        }
+        if ($move === 'open' && $hand['stage'] === 'ready') {
+            $hand['deck'] = $this->cards->deal();
+            $hand['stage'] = 'choosing';
+        } elseif ($hand['stage'] === 'choosing' && count($hand['picked']) < 3 && ctype_digit($move) && ! isset($hand['picked'][$move])) {
+            $hand['picked'][$move] = $hand['deck'][$move];
+        } elseif ($hand['stage'] === 'failed' && $move === ($hand['retry'] ?? null)) {
+            unset($hand['retry']);
+        } elseif (! ($hand['dirty'] ?? false)) {
+            return;
+        }
+
+        $count = count($hand['picked']);
+        $text = "Ситуация · Открыто $count из 3\n";
+        $chosen = array_values($hand['picked']);
+        foreach (DailyCard::POSITIONS as $index => $position) {
+            $text .= "\n".($index + 1).". $position: ".($chosen[$index] ?? '—');
+        }
+        $hand['dirty'] = true;
+        Cache::put($key, $hand, 604800);
+        if ($count < 3) {
+            $buttons = [];
+            foreach (range(1, 6) as $slot) {
+                $buttons[] = ['text' => isset($hand['picked'][$slot]) ? "✓ $slot" : (string) $slot, 'callback_data' => "hand:$token:$slot"];
+            }
+            $this->telegram->editMessage($id, $message, $text."\n\nВыбери карту для позиции «".DailyCard::POSITIONS[$count].'».', array_chunk($buttons, 3));
+        } else {
+            if ($hand['stage'] === 'choosing' || ($hand['stage'] === 'failed' && ! isset($hand['retry']))) {
+                $this->telegram->editMessage($id, $message, $text."\n\nГотовлю трактовку…", []);
+                $hand['stage'] = 'generating';
+                unset($hand['deck']);
+                Cache::put($key, $hand, 604800);
+                $result = $this->cards->selectedReading(array_combine(DailyCard::POSITIONS, $chosen), $zone, $id);
+                $hand['result'] = $result;
+                if ($result['interpreted']) {
+                    $hand['stage'] = 'done';
+                }
+            }
+            if ($hand['stage'] !== 'done') {
+                $hand['stage'] = 'failed';
+                $hand['retry'] ??= 'retry-'.bin2hex(random_bytes(6));
+            }
+            Cache::put($key, $hand, 604800);
+            $result = $hand['result'] ?? null;
+            if ($hand['stage'] === 'done') {
+                Cache::add($this->resultKey($path, $result['id']), $result, 172800);
+                $buttons = $this->resultButtons($result);
+            } else {
+                $buttons = ["hand:$token:".$hand['retry'] => 'Повторить трактовку'];
+            }
+            $this->telegram->editMessage($id, $message, $result['text'] ?? $text."\n\nТрактовка недоступна.", $this->rows($buttons + ['menu' => 'Меню']));
+        }
+        $hand['dirty'] = false;
+        Cache::put($key, $hand, 604800);
     }
 }

@@ -13,6 +13,16 @@ class TelegramClient
         $this->request('sendMessage', ['chat_id' => $chatId, 'text' => $text] + $options);
     }
 
+    public function editMessage(int $chatId, int $messageId, string $text, array $rows): void
+    {
+        $this->request('editMessageText', [
+            'chat_id' => $chatId,
+            'message_id' => $messageId,
+            'text' => $text,
+            'reply_markup' => ['inline_keyboard' => $rows],
+        ]);
+    }
+
     public function answerCallbackQuery(string $id): void
     {
         $this->request('answerCallbackQuery', ['callback_query_id' => $id]);
@@ -40,6 +50,11 @@ class TelegramClient
         } catch (Throwable) {
             // Do not leak the API URL containing the token in an exception.
             throw new RuntimeException("Нет соединения с Telegram API ({$method}).");
+        }
+
+        if ($method === 'editMessageText' && $response->status() === 400
+            && str_contains((string) $response->json('description'), 'message is not modified')) {
+            return;
         }
 
         if (! $response->successful() || $response->json('ok') !== true) {

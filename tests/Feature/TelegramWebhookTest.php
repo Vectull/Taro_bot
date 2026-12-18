@@ -98,17 +98,37 @@ class TelegramWebhookTest extends TestCase
         $this->assertStringContainsString('по Москве', $messages[0]);
     }
 
+    private function startSpread(string $action = 'spread', int $id = 987654321): string
+    {
+        $this->interact($action, $id);
+        $topic = $this->button('hand:');
+        $this->interact($topic, $id);
+        $this->interact($this->button('hand:'), $id);
+
+        return substr($topic, 0, -5);
+    }
+
+    private function completeSpread(string $action, int $id = 987654321): string
+    {
+        $prefix = $this->startSpread($action, $id);
+        foreach ([5, 2, 6] as $slot) {
+            $text = $this->interact($prefix.$slot, $id);
+        }
+
+        return $text;
+    }
+
     private function interact(string $value, int $id = 987654321, bool $input = false): string
     {
         $chat = ['id' => $id, 'type' => 'private'];
         $this->telegram($input ? ['message' => ['chat' => $chat, 'text' => $value]] : [
             'callback_query' => [
                 'id' => 'tap', 'from' => ['id' => $id], 'data' => $value,
-                'message' => ['chat' => $chat],
+                'message' => ['message_id' => 55, 'chat' => $chat],
             ],
         ])->assertOk();
 
-        return Http::recorded(fn (Request $r) => str_ends_with($r->url(), '/sendMessage'))->last()[0]['text'];
+        return Http::recorded(fn (Request $r) => preg_match('~/(sendMessage|editMessageText)$~', $r->url()) === 1)->last()[0]['text'];
     }
 
     public function test_local_dates_and_profile_deletion(): void
@@ -149,7 +169,7 @@ class TelegramWebhookTest extends TestCase
         $this->assertStringContainsString(self::BODY."\n\n".self::QUESTION, $number);
         $this->assertStringContainsString('Медведь', $this->interact('totem'));
         $daily = $this->interact('daily_card');
-        $spread = $this->interact('spread');
+        $spread = $this->completeSpread('spread');
         $calls = Http::recorded(fn (Request $r) => $r->url() === self::API)->values();
         $this->assertCount(4, $calls);
         $results = [];
@@ -254,29 +274,32 @@ class TelegramWebhookTest extends TestCase
         $this->enableOpenAI();
         config(['tarot.openai.user_limit' => 1, 'tarot.openai.bot_limit' => 2]);
         $this->interact('daily_card', 42);
-        $limited = $this->interact('spread', 42);
+        $limited = $this->completeSpread('spread', 42);
         $this->assertStringContainsString('Ситуация:', $limited);
         $this->assertStringContainsString('лимит', $limited);
-        $this->interact('spread', 43);
+        $this->completeSpread('spread', 43);
         $this->assertStringContainsString('лимит', $this->interact('daily_card', 44));
         $this->assertStringContainsString(self::BODY, $this->interact('daily_card', 42));
         $this->assertCalls(2);
         $this->travel(1)->day();
-        $this->interact('spread', 42);
+        $this->completeSpread('spread', 42);
         $this->assertCalls(3);
     }
 
     public function test_replayed_update_and_concurrent_click_do_not_generate_twice(): void
     {
         $this->enableOpenAI();
+        $last = $this->startSpread('spread', 42);
+        $this->interact($last.'5', 42);
+        $this->interact($last.'2', 42);
         $body = ['update_id' => 456, 'callback_query' => [
-            'id' => 'callback', 'from' => ['id' => 42], 'data' => 'spread',
-            'message' => ['chat' => ['type' => 'private', 'id' => 42]],
+            'id' => 'callback', 'from' => ['id' => 42], 'data' => $last.'6',
+            'message' => ['message_id' => 55, 'chat' => ['type' => 'private', 'id' => 42]],
         ]];
         $this->telegram($body)->assertOk();
         $this->telegram($body)->assertOk();
         $user = hash_hmac('sha256', '42', config('app.key'));
-        Cache::lock("gpt:busy:$user", 30)->get(fn () => $this->interact('spread', 42));
+        Cache::lock("gpt:busy:$user", 30)->get(fn () => $this->completeSpread('spread', 42));
         $this->assertCalls(1);
     }
 
@@ -291,7 +314,7 @@ class TelegramWebhookTest extends TestCase
         $first = $this->interact('daily_card');
         $this->assertStringContainsString(self::BODY, $first);
         $this->assertSame($first, $this->interact('daily_card'));
-        $this->assertStringContainsString('недоступна', $this->interact('spread'));
+        $this->assertStringContainsString('недоступна', $this->completeSpread('spread'));
         $this->assertCalls(0);
         $calls = Http::recorded(fn (Request $r) => $r->url() === $url);
         $this->assertCount(2, $calls);
@@ -303,10 +326,13 @@ class TelegramWebhookTest extends TestCase
 
     private const LOCAL = 'http://127.0.0.1:11434/api/generate';
 
-    private function fakePositions(): void
+    private function fakePositions(?callable $followup = null): void
     {
         config(['tarot.provider' => 'ollama']);
-        Http::fake([self::LOCAL => function (Request $request) {
+        Http::fake([self::LOCAL => function (Request $request) use ($followup) {
+            if ($followup && isset(json_decode($request['prompt'], true)['уточнение'])) {
+                return $followup($request);
+            }
             $fields = $request['format']['required'];
             $parts = [];
             foreach ($fields as $field) {
@@ -330,7 +356,7 @@ class TelegramWebhookTest extends TestCase
     {
         $this->fakePositions();
         $key = 'spread:0123456789abcdef';
-        $text = $this->interact($key);
+        $text = $this->completeSpread($key);
         $this->assertSame($text, $this->interact($key));
         $this->assertCount(1, $this->localCalls());
         $request = $this->localCalls()[0][0];
@@ -345,7 +371,7 @@ class TelegramWebhookTest extends TestCase
 
     private function button(string $prefix): string
     {
-        $message = Http::recorded(fn (Request $r) => str_ends_with($r->url(), '/sendMessage'))->last()[0];
+        $message = Http::recorded(fn (Request $r) => preg_match('~/(sendMessage|editMessageText)$~', $r->url()) === 1)->last()[0];
         foreach ($message['reply_markup']['inline_keyboard'] as $row) {
             if (str_starts_with($row[0]['callback_data'], $prefix)) {
                 return $row[0]['callback_data'];
@@ -462,10 +488,10 @@ class TelegramWebhookTest extends TestCase
     {
         config(['tarot.provider' => 'ollama']);
         $answer = fn ($fields) => ['done' => true, 'response' => json_encode($fields)];
-        Http::fake([self::LOCAL => Http::sequence()->pushStatus(503)->pushStatus(503)
+        $this->fakePositions(Http::sequence()->pushStatus(503)
             ->push($answer(['Действие' => 'Запиши, что зависит от тебя.']))
-            ->push($answer(['Нюанс' => 'Важна пауза перед выбором.', 'Вопрос' => 'Что можно отложить?']))]);
-        $this->interact('spread');
+            ->push($answer(['Нюанс' => 'Важна пауза перед выбором.', 'Вопрос' => 'Что можно отложить?'])));
+        $this->completeSpread('spread');
         $act = $this->button('act:');
         $focus = $this->button('focus:');
         $this->assertStringContainsString('ещё раз', $this->interact($act));
@@ -483,7 +509,7 @@ class TelegramWebhookTest extends TestCase
     public function test_private_journal_notes_and_shared_answers_are_local(): void
     {
         $this->fakePositions();
-        $this->interact('spread');
+        $this->completeSpread('spread');
         $save = $this->button('save:');
         $act = $this->button('act:');
         $this->assertStringContainsString('пуст', $this->interact('journal'));
@@ -551,7 +577,7 @@ class TelegramWebhookTest extends TestCase
         $this->fakePositions();
         for ($i = 0; $i < 6; $i++) {
             $this->travel(1)->minute();
-            $this->interact('spread:'.sprintf('%016x', $i));
+            $this->completeSpread('spread:'.sprintf('%016x', $i));
             $this->interact($this->button('save:'));
             $keys[] = $this->button('open:');
         }
@@ -615,9 +641,9 @@ class TelegramWebhookTest extends TestCase
         $reply = fn ($nuance) => ['done' => true, 'response' => json_encode([
             'Нюанс' => $nuance, 'Вопрос' => 'Где можно замедлиться?',
         ])];
-        Http::fake([self::LOCAL => Http::sequence()->pushStatus(503)
-            ->push($reply('Карта'))->push($reply('Спешка мешает услышать собеседника.'))]);
-        $this->interact('spread');
+        $this->fakePositions(Http::sequence()
+            ->push($reply('Карта'))->push($reply('Спешка мешает услышать собеседника.')));
+        $this->completeSpread('spread');
         $focus = $this->button('focus:');
         $this->assertStringContainsString('ещё раз', $this->interact($focus));
         $this->assertStringContainsString('Спешка', $this->interact($focus));
@@ -684,15 +710,15 @@ class TelegramWebhookTest extends TestCase
             self::GROQ => Http::response(['choices' => [['message' => ['content' => json_encode($parts)]]]]),
         ]);
         $key = 'spread:0000000000000001';
-        $text = $this->interact($key);
+        $text = $this->completeSpread($key);
         $this->assertStringContainsString(self::QUESTION, $text);
         $this->assertSame($text, $this->interact($key));
         $this->assertCount(2, $this->providers());
         $this->assertSame($this->providers()[0][0]['messages'], $this->providers()[1][0]['messages']);
-        $this->interact('spread:0000000000000002');
+        $this->completeSpread('spread:0000000000000002');
         $this->assertSame(self::GROQ, $this->providers()[2][0]->url());
         $this->travel(61)->seconds();
-        $this->interact('spread:0000000000000003');
+        $this->completeSpread('spread:0000000000000003');
         $this->assertCount(4, $this->providers());
         $this->assertStringContainsString('api.cloudflare.com', $this->providers()[3][0]->url());
     }
@@ -734,7 +760,7 @@ class TelegramWebhookTest extends TestCase
     {
         config(['tarot.provider' => 'cloud']);
         Http::fake([self::CF => Http::response([], 503)]);
-        $this->assertStringContainsString('недоступна', $this->interact('spread'));
+        $this->assertStringContainsString('недоступна', $this->completeSpread('spread'));
         $this->assertCount(1, $this->providers());
     }
 
@@ -753,7 +779,7 @@ class TelegramWebhookTest extends TestCase
         $answer = $this->interact('years:2027');
         $this->assertStringContainsString('Выбор задач', $answer);
         $this->assertSame($answer, $this->interact('years:2027'));
-        $this->interact('spread');
+        $this->completeSpread('spread');
         $this->interact($this->button('save:'));
         $open = $this->button('open:');
         $this->interact($open);
