@@ -13,11 +13,20 @@ class MysticArt
 
     public function scene(string $name): ?string
     {
-        if (! in_array($name, ['general', 'love', 'work', 'choice', 'deck', 'pair'], true)) {
+        if (! in_array($name, ['general', 'love', 'work', 'choice', 'deck', 'pair', 'numerology', 'personal-year', 'profile', 'journal'], true)) {
             return null;
         }
 
         return $this->load(resource_path("tarot/mystic/$name.png"));
+    }
+
+    public function totem(int $id): ?string
+    {
+        if (! isset(BirthNumber::SYMBOLS[$id])) {
+            return null;
+        }
+
+        return $this->load(resource_path(sprintf('tarot/mystic/totems/%02d.png', $id)));
     }
 
     public function face(string $card): ?string

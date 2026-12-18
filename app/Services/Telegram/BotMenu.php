@@ -127,6 +127,17 @@ class BotMenu
         return false;
     }
 
+    private function section(int $id, string $text, array $buttons, string $scene, ?int $totemId = null): void
+    {
+        if (Cache::get($this->navigationKey($id)) === false) {
+            $this->navigation($id, true);
+        }
+        // A missing face must never show a different animal: retain the original text instead.
+        $image = $totemId === null ? $this->art->scene($scene) : $this->art->totem($totemId);
+        $filename = $totemId === null ? "$scene.png" : sprintf('totem-%02d.png', $totemId);
+        $this->sendIllustrated($id, $text, $buttons, $image, $filename);
+    }
+
     private function save(string $path, array $profile): void
     {
         $disk = Storage::disk('local');
@@ -334,15 +345,10 @@ class BotMenu
         }
         match ($action) {
             'menu' => $this->home($id, $path, forceNavigation: $input !== null),
-            'about' => $this->send($id, 'О себе · выбери, что хочешь узнать.', self::ABOUT),
-            'numerology' => $this->send($id, 'Нумерология · выбери расчёт.', self::NUMEROLOGY),
+            'about' => $this->section($id, 'О себе · выбери, что хочешь узнать.', self::ABOUT, 'profile'),
+            'numerology' => $this->section($id, 'Нумерология · выбери расчёт.', self::NUMEROLOGY, 'numerology'),
             'daily_card' => $this->daily($id, $zone, $notice),
-            'number' => $this->send($id, $this->numbers->message($id, $profile['birth'], false), [
-                'years' => 'Личный год', 'numerology' => 'Назад', 'menu' => 'В меню',
-            ]),
-            'totem' => $this->send($id, $this->numbers->message($id, $profile['birth'], true), [
-                'about' => 'Назад', 'menu' => 'В меню',
-            ]),
+            'number', 'totem' => $this->number($id, $profile['birth'], $action === 'totem'),
             default => null,
         };
     }
@@ -364,6 +370,15 @@ class BotMenu
     {
         $daily = $this->cards->dailyReading($id, $zone);
         $this->sendIllustrated($id, $daily['text']."\n\n".$notice, [], $this->art->face($daily['card']), 'daily-arcana.png');
+    }
+
+    private function number(int $id, string $birth, bool $totem): void
+    {
+        $reading = $this->numbers->reading($id, $birth, $totem);
+        $buttons = $totem
+            ? ['about' => 'Назад', 'menu' => 'В меню']
+            : ['years' => 'Личный год', 'numerology' => 'Назад', 'menu' => 'В меню'];
+        $this->section($id, $reading['text'], $buttons, $totem ? 'totem' : 'numerology', $totem ? $reading['number'] : null);
     }
 
     private function pairAction(int $id, string $path, array $profile, string $action): void
@@ -576,7 +591,7 @@ class BotMenu
     {
         $entries = $profile['journal'] ?? [];
         if (! $entries) {
-            $this->send($id, 'Дневник пуст. Под раскладом нажми «Сохранить в дневник».');
+            $this->section($id, 'Дневник пуст. Под раскладом нажми «✨ Сохранить».', [], 'journal');
 
             return;
         }
@@ -593,7 +608,7 @@ class BotMenu
         if ($page < $pages) {
             $buttons['journal:'.($page + 1)] = 'Старее →';
         }
-        $this->send($id, "Дневник · $page из $pages", $buttons + ['menu' => 'Меню']);
+        $this->section($id, "Дневник · $page из $pages", $buttons + ['menu' => 'Меню'], 'journal');
     }
 
     private function entryAction(int $id, string $path, array $profile, string $action, string $key): void
@@ -669,7 +684,7 @@ class BotMenu
             $text = $this->numbers->personalYear($profile['birth'], $year, $profile['years']);
         }
         $this->save($path, $profile);
-        $this->send($id, $text, $buttons);
+        $this->section($id, $text, $buttons, 'personal-year');
     }
 
     private function ritual(int $id, int $message, string $path, string $move, string $zone, array $hand): void

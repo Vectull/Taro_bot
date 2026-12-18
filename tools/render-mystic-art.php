@@ -582,6 +582,10 @@ function scene(string $key): Engraving
     return $a;
 }
 
+if (realpath($_SERVER['SCRIPT_FILENAME'] ?? '') !== __FILE__) {
+    return;
+}
+
 if (! extension_loaded('gd')) {
     fwrite(STDERR, "Run this tool with PHP CLI and GD.\n");
     exit(1);

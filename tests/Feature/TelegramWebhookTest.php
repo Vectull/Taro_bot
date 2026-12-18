@@ -2,6 +2,7 @@
 
 namespace Tests\Feature;
 
+use App\Services\Tarot\BirthNumber;
 use App\Services\Tarot\DailyCard;
 use App\Services\Tarot\Interpreter;
 use App\Services\Tarot\MysticArt;
@@ -1138,6 +1139,107 @@ class TelegramWebhookTest extends TestCase
         $this->assertCount(2, $this->providers());
         $this->assertSame($this->providers()[0][0]['messages'], $this->providers()[1][0]['messages']);
         $this->assertNotEmpty($this->button('details:'));
+    }
+
+    public function test_section_art_keeps_passive_controls_and_does_not_decorate_forms_or_confirmations(): void
+    {
+        $this->enableOpenAI();
+        $this->interact('/start', input: true);
+        $this->assertStringContainsString('О себе', $this->interact('👤 Профиль', input: true));
+        $this->assertSame(app(MysticArt::class)->scene('profile'), $this->sectionPhoto('profile.png')['photo']);
+        $this->interact($this->button('numerology'));
+        $this->assertSame(app(MysticArt::class)->scene('numerology'), $this->sectionPhoto('numerology.png')['photo']);
+        $this->assertCalls(0);
+
+        $this->assertStringContainsString('дату рождения', $this->interact($this->button('number')));
+        $this->assertStringEndsWith('/sendMessage', Http::recorded()->last()[0]->url());
+        $this->assertStringContainsString('Проверь данные', $this->interact('99.12.1998', input: true));
+        $this->assertStringEndsWith('/sendMessage', Http::recorded()->last()[0]->url());
+        $this->assertStringContainsString('Дата сохранена', $this->interact('15.07.1998', input: true));
+        $this->assertStringEndsWith('/sendMessage', Http::recorded()->last()[0]->url());
+        $this->assertCalls(0);
+
+        $this->interact($this->button('number'));
+        $number = $this->sectionPhoto('numerology.png');
+        $this->assertStringContainsString('15.07.1998', $number['caption']);
+        $this->assertSame('years', $number['reply_markup']['inline_keyboard'][0][0]['callback_data']);
+        $this->interact($this->button('years'));
+        $year = $this->sectionPhoto('personal-year.png');
+        $this->assertStringContainsString('Личный год', $year['caption']);
+        $this->assertNotSame($number['photo'], $year['photo']);
+        $this->assertStringContainsString('→ 6', $this->interact('years:2027'));
+        $this->assertStringContainsString('2027', $this->sectionPhoto('personal-year.png')['caption']);
+        $this->assertStringContainsString('Дневник пуст', $this->interact('📖 Дневник', input: true));
+        $journal = $this->sectionPhoto('journal.png');
+        $this->assertSame([], $journal['reply_markup']['inline_keyboard']);
+        $this->assertCount(2, Http::recorded(fn (Request $r) => isset($this->fields($r)['reply_markup']['keyboard'])));
+        $this->assertCount(1, Http::recorded(fn (Request $r) => isset($this->fields($r)['reply_markup']['remove_keyboard'])));
+        $this->assertCalls(1); // only the requested numerology reading; UI has no model calls
+    }
+
+    public function test_totem_illustration_uses_exact_existing_numeric_id_without_extra_calls(): void
+    {
+        $this->enableOpenAI();
+        $art = app(MysticArt::class);
+        $seen = [];
+        foreach (BirthNumber::SYMBOLS as $code => $animal) {
+            $png = $art->totem($code);
+            $this->assertNotNull($png, $animal);
+            $this->assertSame(IMAGETYPE_PNG, getimagesizefromstring($png)[2]);
+            $seen[] = hash('sha256', $png);
+        }
+        $this->assertCount(9, array_unique($seen));
+        $this->assertNull($art->totem(0));
+        $this->assertNull($art->totem(10));
+
+        $this->interact('totem');
+        $this->interact('01.01.2000', input: true); // 0+1+0+1+2 = 4, bear
+        $this->assertStringContainsString('4 → Медведь', $this->interact('totem'));
+        $photo = $this->sectionPhoto('totem-04.png');
+        $this->assertSame($art->totem(4), $photo['photo']);
+        $request = Http::recorded(fn (Request $r) => $r->url() === self::API)->sole()[0];
+        $this->assertSame(['животное' => 'Медведь'], json_decode($request['input'], true)['result']);
+        $this->assertCalls(1);
+    }
+
+    public function test_missing_totem_art_preserves_specific_result_and_buttons(): void
+    {
+        $this->enableOpenAI();
+        $art = \Mockery::mock(MysticArt::class)->makePartial();
+        $art->shouldReceive('totem')->once()->with(4)->andReturnNull();
+        $this->instance(MysticArt::class, $art);
+        $this->interact('totem');
+        $this->interact('01.01.2000', input: true);
+        $this->assertStringContainsString('4 → Медведь', $this->interact('totem'));
+        $request = Http::recorded()->last()[0];
+        $this->assertStringEndsWith('/sendMessage', $request->url());
+        $this->assertSame('about', $this->fields($request)['reply_markup']['inline_keyboard'][0][0]['callback_data']);
+        $this->assertCalls(1);
+    }
+
+    public function test_each_existing_spread_theme_uses_its_own_art_and_pair_reuses_its_scene(): void
+    {
+        $art = app(MysticArt::class);
+        $seen = [];
+        foreach (['love', 'work', 'choice', 'general'] as $scene) {
+            $this->interact('mystic');
+            $base = substr($this->button('hand:'), 0, -strlen('theme-love'));
+            $this->interact($base.($scene === 'general' ? 'theme' : 'theme-'.$scene));
+            $photo = $this->sectionPhoto("deck-$scene.png");
+            $this->assertSame($art->scene($scene), $photo['photo']);
+            $seen[] = hash('sha256', $photo['photo']);
+        }
+        $this->assertCount(4, array_unique($seen));
+        $this->interact('pair');
+        $this->assertSame($art->scene('pair'), $this->sectionPhoto('pair.png')['photo']);
+        $this->assertCount(0, $this->providers());
+    }
+
+    private function sectionPhoto(string $filename): array
+    {
+        $previous = Http::recorded()->last()[0];
+        $this->assertTrue($previous->hasFile('photo', null, $filename));
+        return $this->fields($previous);
     }
 
     private function activeHandOptional(): ?array

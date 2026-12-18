@@ -49,16 +49,22 @@ class BirthNumber
 
     public function message(int $id, string $date, bool $totem): string
     {
+        return $this->reading($id, $date, $totem)['text'];
+    }
+
+    /** @return array{number: int, text: string} */
+    public function reading(int $id, string $date, bool $totem): array
+    {
         $steps = $this->steps($date);
         $number = end($steps);
         if ($totem) {
             $animal = self::SYMBOLS[$number];
 
-            return "Тотем · авторский символ\n{$number} → {$animal}\n\n"
-                .$this->interpreter->explain($id, 'Тотем', ['животное' => $animal]);
+            return ['number' => $number, 'text' => "Тотем · авторский символ\n{$number} → {$animal}\n\n"
+                .$this->interpreter->explain($id, 'Тотем', ['животное' => $animal])];
         }
 
-        return "Нумерология\n".implode(' → ', $steps)."\n\n"
-            .$this->interpreter->explain($id, 'Нумерология', ['число' => $number]);
+        return ['number' => $number, 'text' => "Нумерология\n".implode(' → ', $steps)."\n\n"
+            .$this->interpreter->explain($id, 'Нумерология', ['число' => $number])];
     }
 }
