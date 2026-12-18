@@ -26,6 +26,12 @@ class DailyCard
 
     public function messageFor(int $userId, ?string $zone = null): string
     {
+        return $this->dailyReading($userId, $zone)['text'];
+    }
+
+    /** @return array{card: string, text: string} */
+    public function dailyReading(int $userId, ?string $zone = null): array
+    {
         $key = (string) config('app.key');
         if ($key === '') {
             throw new RuntimeException('Выполни php artisan key:generate.');
@@ -35,8 +41,8 @@ class DailyCard
         $hash = hash_hmac('sha256', "daily-card:v1:{$userId}:".$day->toDateString(), $key);
         $name = $this->cards[hexdec(substr($hash, 0, 7)) % count($this->cards)];
 
-        return '🔮 Карта дня · '.$day->format('d.m.Y')."\n".$name."\n\n"
-            .$this->interpreter->explain($userId, 'Карта дня', ['карта' => $name], $day->toDateString());
+        return ['card' => $name, 'text' => '🌙 Карта дня · '.$day->format('d.m.Y')."\n".$name."\n\n"
+            .$this->interpreter->explain($userId, 'Карта дня', ['карта' => $name], $day->toDateString())];
     }
 
     public function deal(): array

@@ -15,7 +15,15 @@ class TelegramClient
 
     public function sendPhoto(int $chatId, string $path, string $caption, array $rows): bool
     {
-        if (! is_readable($path) || ($image = file_get_contents($path)) === false) {
+        $bytes = is_readable($path) ? @file_get_contents($path) : false;
+
+        return is_string($bytes) && $this->sendImage($chatId, $bytes, $caption, $rows, basename($path));
+    }
+
+    public function sendImage(int $chatId, string $image, string $caption, array $rows, string $filename = 'mystic-tarot.png'): bool
+    {
+        // Count UTF-16 code units conservatively, including emoji; no format markup.
+        if (strlen(mb_convert_encoding($caption, 'UTF-16LE', 'UTF-8')) > 2048) {
             return false;
         }
         try {
@@ -23,7 +31,7 @@ class TelegramClient
                 'chat_id' => $chatId,
                 'caption' => $caption,
                 'reply_markup' => json_encode(['inline_keyboard' => $rows], JSON_THROW_ON_ERROR),
-            ], $image);
+            ], $image, $filename);
 
             return true;
         } catch (RuntimeException) {
@@ -37,6 +45,16 @@ class TelegramClient
             'chat_id' => $chatId,
             'message_id' => $messageId,
             'text' => $text,
+            'reply_markup' => ['inline_keyboard' => $rows],
+        ]);
+    }
+
+    public function editCaption(int $chatId, int $messageId, string $caption, array $rows): void
+    {
+        $this->request('editMessageCaption', [
+            'chat_id' => $chatId,
+            'message_id' => $messageId,
+            'caption' => $caption,
             'reply_markup' => ['inline_keyboard' => $rows],
         ]);
     }
@@ -55,7 +73,7 @@ class TelegramClient
         ]);
     }
 
-    private function request(string $method, array $payload, ?string $image = null): void
+    private function request(string $method, array $payload, ?string $image = null, ?string $filename = null): void
     {
         $token = (string) config('services.telegram.bot_token');
         if (! preg_match('/^\d+:[A-Za-z0-9_-]+$/D', $token)) {
@@ -65,7 +83,7 @@ class TelegramClient
         try {
             $request = Http::withoutRedirecting()->connectTimeout(3)->timeout(5);
             if ($image !== null) {
-                $request->attach('photo', $image, 'lunar-welcome.png', ['Content-Type' => 'image/png']);
+                $request->attach('photo', $image, $filename, ['Content-Type' => 'image/png']);
             }
             $response = $request->post("https://api.telegram.org/bot{$token}/{$method}", $payload);
         } catch (Throwable) {
@@ -73,7 +91,7 @@ class TelegramClient
             throw new RuntimeException("Нет соединения с Telegram API ({$method}).");
         }
 
-        if ($method === 'editMessageText' && $response->status() === 400
+        if (in_array($method, ['editMessageText', 'editMessageCaption'], true) && $response->status() === 400
             && str_contains((string) $response->json('description'), 'message is not modified')) {
             return;
         }

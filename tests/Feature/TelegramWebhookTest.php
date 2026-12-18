@@ -4,6 +4,7 @@ namespace Tests\Feature;
 
 use App\Services\Tarot\DailyCard;
 use App\Services\Tarot\Interpreter;
+use App\Services\Tarot\MysticArt;
 use Illuminate\Http\Client\Request;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Http;
@@ -48,15 +49,19 @@ class TelegramWebhookTest extends TestCase
             'text' => '/start',
         ]])->assertOk()->assertExactJson(['ok' => true]);
 
-        $request = Http::recorded()->sole()[0];
+        $this->assertSame(
+            ['🏠 Главная', '📖 Дневник', '👤 Профиль'],
+            array_column(Http::recorded()->first()[0]['reply_markup']['keyboard'][0], 'text'),
+        );
+        $request = Http::recorded()->last()[0];
         $this->assertStringEndsWith('/sendPhoto', $request->url());
         $parts = array_column($request->data(), 'contents', 'name');
         $this->assertSame('42', (string) $parts['chat_id']);
         $this->assertSame('Что подскажут карты?', $parts['caption']);
         $this->assertTrue($request->hasFile('photo', null, 'lunar-welcome.png'));
         $rows = json_decode($parts['reply_markup'], true)['inline_keyboard'];
-        $this->assertSame([['Начать расклад'], ['Карта дня'], ['О себе', 'Дневник']], array_map(fn ($row) => array_column($row, 'text'), $rows));
-        $this->assertMatchesRegularExpression('/^spread:[a-f0-9]{16}$/D', $rows[0][0]['callback_data']);
+        $this->assertSame([['🔮 Начать расклад'], ['🌙 Карта дня']], array_map(fn ($row) => array_column($row, 'text'), $rows));
+        $this->assertMatchesRegularExpression('/^mystic:[a-f0-9]{16}$/D', $rows[0][0]['callback_data']);
         $this->assertSame('daily_card', $rows[1][0]['callback_data']);
     }
 
@@ -72,8 +77,8 @@ class TelegramWebhookTest extends TestCase
 
         $this->assertSame('Что подскажут карты?', $this->interact('/start', input: true));
         $rows = Http::recorded()->last()[0]['reply_markup']['inline_keyboard'];
-        $this->assertSame([['Начать расклад'], ['Карта дня'], ['О себе', 'Дневник']], array_map(fn ($row) => array_column($row, 'text'), $rows));
-        Http::assertSentCount(2);
+        $this->assertSame([['🔮 Начать расклад'], ['🌙 Карта дня']], array_map(fn ($row) => array_column($row, 'text'), $rows));
+        Http::assertSentCount(3);
     }
 
     public function test_nested_navigation_does_not_require_profile_data(): void
@@ -130,8 +135,8 @@ class TelegramWebhookTest extends TestCase
         Http::assertSent(fn (Request $r) => str_ends_with($r->url(), '/answerCallbackQuery')
             && $r['callback_query_id'] === 'test-callback');
         Http::assertSentCount(6);
-        $messages = Http::recorded(fn (Request $r) => str_ends_with($r->url(), '/sendMessage'))
-            ->map(fn (array $pair) => $pair[0]['text'])->values();
+        $messages = Http::recorded(fn (Request $r) => str_ends_with($r->url(), '/sendPhoto'))
+            ->map(fn (array $pair) => $this->fields($pair[0])['caption'])->values();
         $this->assertSame($messages[0], $messages[1]);
         $this->assertStringContainsString('16.12.2026', $messages[0]);
         $this->assertStringContainsString('17.12.2026', $messages[2]);
@@ -169,8 +174,9 @@ class TelegramWebhookTest extends TestCase
             ],
         ])->assertOk();
 
-        $reply = Http::recorded(fn (Request $r) => preg_match('~/(sendMessage|sendPhoto|editMessageText)$~', $r->url()) === 1)->last()[0];
-        return $reply->isMultipart() ? array_column($reply->data(), 'contents', 'name')['caption'] : $reply['text'];
+        $reply = Http::recorded(fn (Request $r) => preg_match('~/(sendMessage|sendPhoto|editMessageText|editMessageCaption)$~', $r->url()) === 1)->last()[0];
+        $fields = $this->fields($reply);
+        return $fields['text'] ?? $fields['caption'];
     }
 
     public function test_local_dates_and_profile_deletion(): void
@@ -413,9 +419,20 @@ class TelegramWebhookTest extends TestCase
         $this->assertStringContainsString("Вывод: Связь всех образов в выборе темпа.\n\nКакой темп мне подходит?", $text);
     }
 
+    private function fields(Request $request): array
+    {
+        $fields = $request->isMultipart() ? array_column($request->data(), 'contents', 'name') : $request->data();
+        if (is_string($fields['reply_markup'] ?? null)) {
+            $fields['reply_markup'] = json_decode($fields['reply_markup'], true, flags: JSON_THROW_ON_ERROR);
+        }
+
+        return $fields;
+    }
+
     private function button(string $prefix): string
     {
-        $message = Http::recorded(fn (Request $r) => preg_match('~/(sendMessage|editMessageText)$~', $r->url()) === 1)->last()[0];
+        $request = Http::recorded(fn (Request $r) => isset($this->fields($r)['reply_markup']['inline_keyboard']))->last()[0];
+        $message = $this->fields($request);
         foreach ($message['reply_markup']['inline_keyboard'] as $row) {
             if (str_starts_with($row[0]['callback_data'], $prefix)) {
                 return $row[0]['callback_data'];
@@ -999,6 +1016,133 @@ class TelegramWebhookTest extends TestCase
         }
         $this->assertStringNotContainsString('Вывод:', $failed);
         $this->assertStringContainsString(self::QUESTION, $success);
+    }
+
+    public function test_v3_ritual_splits_native_navigation_and_inline_keyboards_and_illustrates_exact_cards(): void
+    {
+        $this->fakePositions();
+        $this->interact('/start', input: true);
+        $this->interact($this->button('mystic:'));
+        $this->assertTrue(Http::recorded(fn (Request $r) => ($this->fields($r)['reply_markup']['remove_keyboard'] ?? false) === true)->isNotEmpty());
+        $theme = $this->button('hand:');
+        $this->assertStringEndsWith(':theme-love', $theme);
+        $this->assertStringContainsString('Выбери 3 карты из 6.', $this->interact($theme));
+        $scene = Http::recorded(fn (Request $r) => $r->hasFile('photo', null, 'deck-love.png'))->sole()[0];
+        $buttons = $this->fields($scene)['reply_markup']['inline_keyboard'];
+        $this->assertSame([['Карта 1', 'Карта 2'], ['Карта 3', 'Карта 4'], ['Карта 5', 'Карта 6'], ['Отмена']],
+            array_map(fn ($row) => array_column($row, 'text'), $buttons));
+        $prefix = substr($theme, 0, -strlen('theme-love'));
+        $deck = $this->activeHand()['deck'];
+        $this->assertStringContainsString('Выбрано 1 из 3.', $this->interact($prefix.'2'));
+        $before = Http::recorded()->count();
+        $this->interact($prefix.'2');
+        $this->assertCount($before + 1, Http::recorded()); // only callback acknowledgement
+        $this->interact($prefix.'4');
+        $this->assertCount(0, $this->localCalls());
+        $this->assertStringContainsString('Вывод:', $this->interact($prefix.'1'));
+        $photo = Http::recorded(fn (Request $r) => $r->hasFile('photo', null, 'three-arcana.png'));
+        if (function_exists('imagecreatetruecolor')) {
+            $out = $this->fields($photo->sole()[0]);
+            $this->assertSame([960, 554], array_slice(getimagesizefromstring($out['photo']), 0, 2));
+            $this->assertSame(app(MysticArt::class)->collage([$deck[2], $deck[4], $deck[1]]), $out['photo']);
+        } else {
+            $this->assertCount(0, $photo);
+            $out = $this->fields(Http::recorded()->last()[0]);
+            $this->assertStringContainsString('Вывод:', $out['text']);
+        }
+        $this->assertSame(['Полная трактовка', '✨ Сохранить'], array_column(array_column($out['reply_markup']['inline_keyboard'], 0), 'text'));
+        $this->assertNull($out['reply_markup']['keyboard'] ?? null);
+        $this->assertCount(2, Http::recorded(fn (Request $r) => isset($this->fields($r)['reply_markup']['keyboard'])));
+        $save = $this->button('save:');
+        $this->assertStringContainsString('Разбор темы', $this->interact($this->button('details:')));
+        $this->assertStringContainsString('Сохранено в дневнике', $this->interact($save));
+        $this->assertStringContainsString('Дневник', $this->interact('📖 Дневник', input: true));
+        $journal = $this->button('open:');
+        $this->assertStringContainsString('Разбор темы', $this->interact($journal));
+        $this->assertCount(1, $this->localCalls());
+        $this->assertSame([$deck[2], $deck[4], $deck[1]],
+            array_column(json_decode($this->localCalls()[0][0]['prompt'], true)['позиции'], 'карта'));
+    }
+
+    public function test_v3_cancel_restores_navigation_and_rejects_stale_hand(): void
+    {
+        $this->fakePositions();
+        $this->interact('/start', input: true);
+        $this->interact($this->button('mystic:'));
+        $theme = $this->button('hand:');
+        $this->interact($theme);
+        $prefix = substr($theme, 0, -strlen('theme-love'));
+        $this->interact($prefix.'1');
+        $this->assertStringContainsString('Что подскажут карты?', $this->interact($prefix.'cancel'));
+        $before = Http::recorded()->count();
+        $this->interact($prefix.'2');
+        $this->assertCount($before + 1, Http::recorded());
+        $this->assertCount(0, $this->localCalls());
+        $this->assertNull($this->activeHandOptional());
+    }
+
+    public function test_v3_profile_prompt_hides_navigation_then_restores_it(): void
+    {
+        $this->interact('/start', input: true);
+        $this->interact('👤 Профиль', input: true);
+        $this->interact($this->button('profile'));
+        $this->interact($this->button('birth'));
+        $this->assertCount(1, Http::recorded(fn (Request $r) => ($this->fields($r)['reply_markup']['remove_keyboard'] ?? false) === true));
+        $this->assertStringContainsString('Проверь данные', $this->interact('31.02.1998', input: true));
+        $this->assertStringContainsString('15.07.1998', $this->interact('15.07.1998', input: true));
+        $this->assertCount(2, Http::recorded(fn (Request $r) => isset($this->fields($r)['reply_markup']['keyboard'])));
+        $this->assertCount(1, Http::recorded(fn (Request $r) => ($this->fields($r)['reply_markup']['remove_keyboard'] ?? false) === true));
+    }
+
+    public function test_v3_all_arcana_are_distinct_and_day_card_uses_the_matching_face(): void
+    {
+        $art = app(MysticArt::class);
+        $hashes = [];
+        foreach (require resource_path('tarot/major_arcana.php') as $arcana) {
+            $png = $art->face($arcana);
+            $this->assertNotNull($png);
+            $this->assertSame([320, 480], array_slice(getimagesizefromstring($png), 0, 2));
+            $hashes[] = hash('sha256', $png);
+        }
+        $this->assertCount(22, array_unique($hashes));
+        $this->interact('daily_card');
+        $photo = Http::recorded(fn (Request $r) => $r->hasFile('photo', null, 'daily-arcana.png'))->sole()[0];
+        $parts = $this->fields($photo);
+        $card = explode("\n", $parts['caption'])[1];
+        $this->assertSame($art->face($card), $parts['photo']);
+    }
+
+    public function test_v3_retry_and_transport_fallback_keep_selection_and_one_generation_per_attempt(): void
+    {
+        config(['tarot.provider' => 'cloud']);
+        Http::swap(new \Illuminate\Http\Client\Factory);
+        Http::preventStrayRequests();
+        Http::fake([
+            'https://api.telegram.org/*/sendPhoto' => Http::response(['ok' => false], 400),
+            'https://api.telegram.org/*' => Http::response(['ok' => true]),
+            self::CF => Http::sequence()->pushStatus(503)
+                ->push(['result' => ['response' => $this->cloudParts(DailyCard::POSITIONS)]]),
+        ]);
+        $this->interact('/start', input: true);
+        $this->interact($this->button('mystic:'));
+        $theme = $this->button('hand:');
+        $this->interact($theme);
+        $prefix = substr($theme, 0, -strlen('theme-love'));
+        foreach ([2, 4, 1] as $slot) {
+            $first = $this->interact($prefix.$slot);
+        }
+        $this->assertStringContainsString('повторить с теми же картами', $first);
+        $retry = $this->button($prefix.'retry-');
+        $this->assertStringContainsString('Вывод:', $this->interact($retry));
+        $this->interact($retry);
+        $this->assertCount(2, $this->providers());
+        $this->assertSame($this->providers()[0][0]['messages'], $this->providers()[1][0]['messages']);
+        $this->assertNotEmpty($this->button('details:'));
+    }
+
+    private function activeHandOptional(): ?array
+    {
+        return Cache::get('hand:profiles/'.hash_hmac('sha256', '987654321', config('app.key')));
     }
 
     private function telegram(array $body)

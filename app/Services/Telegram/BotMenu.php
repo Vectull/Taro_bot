@@ -5,6 +5,7 @@ namespace App\Services\Telegram;
 use App\Services\Tarot\BirthNumber;
 use App\Services\Tarot\DailyCard;
 use App\Services\Tarot\Interpreter;
+use App\Services\Tarot\MysticArt;
 use DateTimeImmutable;
 use DateTimeZone;
 use Illuminate\Http\Request;
@@ -15,9 +16,14 @@ use Illuminate\Support\Facades\Storage;
 class BotMenu
 {
     private const HOME = [
-        'spread' => 'Начать расклад',
-        'daily_card' => 'Карта дня',
-        ['about' => 'О себе', 'journal' => 'Дневник'],
+        'mystic' => '🔮 Начать расклад',
+        'daily_card' => '🌙 Карта дня',
+    ];
+
+    private const NAV = [
+        '🏠 Главная' => 'menu',
+        '📖 Дневник' => 'journal',
+        '👤 Профиль' => 'about',
     ];
 
     private const ABOUT = [
@@ -46,10 +52,22 @@ class BotMenu
         private BirthNumber $numbers,
         private Interpreter $interpreter,
         private Request $request,
+        private MysticArt $art,
     ) {}
 
-    private function send(int $id, string $text, array $buttons = ['menu' => 'В меню']): void
+    private function send(int $id, string $text, array $buttons = [], bool $updateNavigation = true): void
     {
+        if ($updateNavigation) {
+            if (in_array('Отмена', $buttons, true)) {
+                $this->navigation($id, false);
+            } elseif (Cache::get($this->navigationKey($id)) === false) {
+                $this->navigation($id, true);
+            }
+        }
+        // The native panel handles these once the user has entered the v3 home.
+        if (Cache::get($this->navigationKey($id)) === true) {
+            unset($buttons['menu'], $buttons['journal']);
+        }
         while (mb_strlen($text) > 4000) {
             $this->telegram->sendMessage($id, mb_substr($text, 0, 4000));
             $text = mb_substr($text, 4000);
@@ -63,7 +81,7 @@ class BotMenu
         foreach ($buttons as $action => $label) {
             $row = [];
             foreach (is_array($label) ? $label : [$action => $label] as $callback => $text) {
-                if ($callback === 'spread') {
+                if (in_array($callback, ['spread', 'mystic'], true)) {
                     $callback .= ':'.bin2hex(random_bytes(8));
                 }
                 $row[] = ['text' => $text, 'callback_data' => $callback];
@@ -72,6 +90,41 @@ class BotMenu
         }
 
         return $rows;
+    }
+
+    private function navigationKey(int $id): string
+    {
+        return 'telegram-navigation:'.hash_hmac('sha256', (string) $id, config('app.key'));
+    }
+
+    private function navigation(int $id, bool $visible, ?string $prompt = null, bool $force = false): void
+    {
+        $key = $this->navigationKey($id);
+        if (! $force && Cache::get($key) === $visible) {
+            return;
+        }
+        $markup = $visible ? [
+            'keyboard' => [array_map(fn ($label) => ['text' => $label], array_keys(self::NAV))],
+            'resize_keyboard' => true,
+            'is_persistent' => true,
+        ] : ['remove_keyboard' => true];
+        $this->telegram->sendMessage($id, $prompt ?? ($visible ? 'Навигация внизу.' : 'Можно отменить этот шаг.'), [
+            'reply_markup' => $markup,
+        ]);
+        Cache::put($key, $visible, now()->addDays(30));
+    }
+
+    private function sendIllustrated(int $id, string $text, array $buttons, ?string $image, string $filename): bool
+    {
+        if (Cache::get($this->navigationKey($id)) === true) {
+            unset($buttons['menu'], $buttons['journal']);
+        }
+        if ($image !== null && $this->telegram->sendImage($id, $image, $text, $this->rows($buttons), $filename)) {
+            return true;
+        }
+        $this->send($id, $text, $buttons, updateNavigation: false);
+
+        return false;
     }
 
     private function save(string $path, array $profile): void
@@ -122,6 +175,14 @@ class BotMenu
         }
         $pending = $profile['pending'] ?? null;
         $cancel = ['menu' => 'Отмена'];
+        $activeInput = isset($profile['noteFor']) || isset($profile['draft']) || $pending !== null;
+        if ($input !== null && ! $activeInput && Cache::get($this->navigationKey($id)) === true) {
+            $value = trim($input);
+            if (isset(self::NAV[$value])) {
+                $action = self::NAV[$value];
+                $input = null;
+            }
+        }
 
         if (isset($profile['noteFor'])) {
             $key = $profile['noteFor'];
@@ -146,6 +207,10 @@ class BotMenu
             return;
         }
         if (str_starts_with($action, 'pair')) {
+            $hand = Cache::get("hand:$path");
+            if (($hand['mystic'] ?? false) && in_array($hand['stage'], ['theme', 'choosing'], true)) {
+                Cache::forget("hand:$path");
+            }
             unset($profile['pending']);
             $this->pairAction($id, $path, $profile, $action);
 
@@ -158,7 +223,7 @@ class BotMenu
 
         if ($input !== null) {
             $value = trim($input);
-            if (preg_match('/^\/start(?:@[a-z0-9_]+)?(?:\s|$)/i', $value)) {
+            if (preg_match('/^\/(?:start|cancel)(?:@[a-z0-9_]+)?(?:\s|$)/i', $value)) {
                 $action = 'menu';
             } elseif (preg_match('/^\/settings(?:@[a-z0-9_]+)?(?:\s|$)/i', $value)) {
                 $action = 'profile';
@@ -241,19 +306,24 @@ class BotMenu
 
             return;
         }
-        if ($action === 'spread' || preg_match('/^spread:[a-f0-9]{16}$/D', $action)) {
-            if ($action !== 'spread' && ! Cache::add("started:$path:$action", true, 172800)) {
+        if (preg_match('/^(?:spread|mystic)(?::[a-f0-9]{16})?$/D', $action)) {
+            $mystic = str_starts_with($action, 'mystic');
+            if (str_contains($action, ':') && ! Cache::add("started:$path:$action", true, 172800)) {
                 return;
             }
             $token = bin2hex(random_bytes(10));
             Cache::put("hand:$path", ['token' => $token, 'expires' => now()->addHours(48)->timestamp,
-                'stage' => 'theme', 'picked' => []], 604800);
-            $this->send($id, "Расклад на три карты\nВыбери тему.", [
+                'stage' => 'theme', 'picked' => [], 'mystic' => $mystic], 604800);
+            if ($mystic) {
+                $this->navigation($id, false, 'Выбери тему расклада.');
+            }
+            $buttons = [
                 ["hand:$token:theme-love" => 'Любовь', "hand:$token:theme-work" => 'Работа'],
                 ["hand:$token:theme-choice" => 'Сложный выбор', "hand:$token:theme" => 'Общий'],
                 'pair' => 'Прогноз для пары',
-                'menu' => 'В меню',
-            ]);
+                'menu' => $mystic ? 'Отмена' : 'В меню',
+            ];
+            $this->send($id, $mystic ? 'Расклад на три карты' : "Расклад на три карты\nВыбери тему.", $buttons, updateNavigation: false);
 
             return;
         }
@@ -263,10 +333,10 @@ class BotMenu
             return;
         }
         match ($action) {
-            'menu' => $this->home($id),
+            'menu' => $this->home($id, $path, forceNavigation: $input !== null),
             'about' => $this->send($id, 'О себе · выбери, что хочешь узнать.', self::ABOUT),
             'numerology' => $this->send($id, 'Нумерология · выбери расчёт.', self::NUMEROLOGY),
-            'daily_card' => $this->send($id, $this->cards->messageFor($id, $zone)."\n\n".$notice, self::HOME),
+            'daily_card' => $this->daily($id, $zone, $notice),
             'number' => $this->send($id, $this->numbers->message($id, $profile['birth'], false), [
                 'years' => 'Личный год', 'numerology' => 'Назад', 'menu' => 'В меню',
             ]),
@@ -277,12 +347,23 @@ class BotMenu
         };
     }
 
-    private function home(int $id): void
+    private function home(int $id, string $path, bool $forceNavigation = false): void
     {
+        $hand = Cache::get("hand:$path");
+        if (($hand['mystic'] ?? false) && in_array($hand['stage'], ['theme', 'choosing'], true)) {
+            Cache::forget("hand:$path");
+        }
+        $this->navigation($id, true, force: $forceNavigation);
         $text = 'Что подскажут карты?';
         if (! $this->telegram->sendPhoto($id, resource_path('tarot/lunar-welcome.png'), $text, $this->rows(self::HOME))) {
             $this->send($id, $text, self::HOME);
         }
+    }
+
+    private function daily(int $id, ?string $zone, string $notice): void
+    {
+        $daily = $this->cards->dailyReading($id, $zone);
+        $this->sendIllustrated($id, $daily['text']."\n\n".$notice, [], $this->art->face($daily['card']), 'daily-arcana.png');
     }
 
     private function pairAction(int $id, string $path, array $profile, string $action): void
@@ -320,7 +401,10 @@ class BotMenu
         }
         if (! $pair) {
             $this->save($path, $profile);
-            $this->send($id, 'Сохранённой пары нет.', ['pair_add' => 'Добавить пару', 'menu' => 'Меню']);
+            if (Cache::get($this->navigationKey($id)) === false) {
+                $this->navigation($id, true);
+            }
+            $this->sendIllustrated($id, 'Сохранённой пары нет.', ['pair_add' => 'Добавить пару'], $this->art->scene('pair'), 'pair.png');
 
             return;
         }
@@ -353,9 +437,12 @@ class BotMenu
         if ($reading && is_array($result)) {
             $buttons = $this->resultButtons($result) + $buttons;
         }
-        $this->send($id, $names."\n\n".($reading ? ($result['text'] ?? $result) : 'Пара сохранена.'), $buttons + [
-            'pair_add' => 'Изменить пару', 'pair_delete:'.$pair['key'] => 'Удалить пару', 'menu' => 'Меню',
-        ]);
+        if (Cache::get($this->navigationKey($id)) === false) {
+            $this->navigation($id, true);
+        }
+        $this->sendIllustrated($id, $names."\n\n".($reading ? ($result['text'] ?? $result) : 'Пара сохранена.'), $buttons + [
+            'pair_add' => 'Изменить пару', 'pair_delete:'.$pair['key'] => 'Удалить пару',
+        ], $this->art->scene('pair'), 'pair.png');
     }
 
     private function pairInput(int $id, string $path, array $profile, ?string $value): void
@@ -585,16 +672,150 @@ class BotMenu
         $this->send($id, $text, $buttons);
     }
 
+    private function ritual(int $id, int $message, string $path, string $move, string $zone, array $hand): void
+    {
+        $key = "hand:$path";
+        $token = $hand['token'];
+        if ($hand['expires'] <= now()->timestamp) {
+            Cache::forget($key);
+            $this->navigation($id, true, 'Срок расклада истёк. Начни новый.');
+            $this->send($id, 'Открой новый расклад.', ['mystic' => '🔮 Начать расклад']);
+
+            return;
+        }
+
+        if ($hand['stage'] === 'theme' && str_starts_with($move, 'theme')) {
+            $hand['topic'] = $move === 'theme' ? null : substr($move, 6);
+            $hand['deck'] = $this->cards->deal();
+            $hand['stage'] = 'choosing';
+            Cache::put($key, $hand, 604800);
+            [$text, $buttons] = $this->ritualBoard($hand);
+            $scene = $hand['topic'] ?? 'general';
+            $hand['photo'] = $this->sendIllustrated($id, $text, $buttons,
+                $this->art->scene($scene) ?? $this->art->scene('deck'), 'deck-'.$scene.'.png');
+            Cache::put($key, $hand, 604800);
+
+            return;
+        }
+
+        $newPick = $hand['stage'] === 'choosing' && ctype_digit($move) && count($hand['picked']) < 3;
+        $retry = $hand['stage'] === 'failed' && $move === ($hand['retry'] ?? null);
+        if (! $newPick && ! $retry) {
+            return;
+        }
+
+        if ($newPick) {
+            if (($hand['message'] ?? $message) !== $message || isset($hand['picked'][$move])) {
+                return;
+            }
+            $hand['message'] = $message;
+            $hand['picked'][$move] = $hand['deck'][$move];
+            Cache::put($key, $hand, 604800);
+
+            [$text, $buttons] = $this->ritualBoard($hand);
+            $complete = count($hand['picked']) === 3;
+            try {
+                if ($hand['photo'] ?? false) {
+                    $this->telegram->editCaption($id, $message, $text, $complete ? [] : $this->rows($buttons));
+                } else {
+                    $this->telegram->editMessage($id, $message, $text, $complete ? [] : $this->rows($buttons));
+                }
+            } catch (\RuntimeException) {
+                if (! $complete) {
+                    unset($hand['message']);
+                    $hand['photo'] = false;
+                    Cache::put($key, $hand, 604800);
+                    $this->send($id, $text, $buttons, updateNavigation: false);
+                }
+            }
+            if (! $complete) {
+                return;
+            }
+            $this->navigation($id, true, 'Готовлю трактовку…');
+        }
+        $hand['stage'] = 'generating';
+        unset($hand['retry'], $hand['deck']);
+        Cache::put($key, $hand, 604800);
+        $result = $this->cards->selectedReading(
+            array_combine(DailyCard::POSITIONS, array_values($hand['picked'])), $zone, $id, $hand['topic'] ?? null,
+        );
+
+        if (! $result['interpreted']) {
+            $hand['stage'] = 'failed';
+            $hand['retry'] = 'retry-'.bin2hex(random_bytes(6));
+            Cache::put($key, $hand, 604800);
+            $this->send($id, $result['summary']."\nМожно повторить с теми же картами.", [
+                "hand:$token:".$hand['retry'] => 'Повторить трактовку',
+            ]);
+
+            return;
+        }
+
+        $hand['stage'] = 'done';
+        Cache::put($key, $hand, 604800);
+        Cache::add($this->resultKey($path, $result['id']), $result, 172800);
+        $this->sendIllustrated($id, $result['summary'], [
+            'details:'.$result['id'] => 'Полная трактовка',
+            'save:'.$result['id'] => '✨ Сохранить',
+        ], $this->art->collage($result['cards']), 'three-arcana.png');
+    }
+
+    private function ritualBoard(array $hand): array
+    {
+        $title = DailyCard::TOPICS[$hand['topic'] ?? null] ?? 'Общий расклад';
+        $chosen = array_values($hand['picked']);
+        $count = count($chosen);
+        $text = $title."\n".($count ? "Выбрано $count из 3." : 'Выбери 3 карты из 6.');
+        foreach ($chosen as $i => $card) {
+            $text .= "\n".DailyCard::POSITIONS[$i].": $card";
+        }
+        if ($count < 3) {
+            $text .= "\n\nСледующая позиция: ".DailyCard::POSITIONS[$count].'.';
+        }
+        $token = $hand['token'];
+        $buttons = [];
+        foreach ([1, 3, 5] as $left) {
+            $row = [];
+            foreach ([$left, $left + 1] as $slot) {
+                $row["hand:$token:$slot"] = (isset($hand['picked'][$slot]) ? '✓ ' : '')."Карта $slot";
+            }
+            $buttons[] = $row;
+        }
+        $buttons["hand:$token:cancel"] = 'Отмена';
+
+        return [$text, $buttons];
+    }
+
     // Called inside the same per-owner lock as diary and profile changes.
     private function hand(int $id, int $message, string $path, string $action, string $zone): void
     {
-        if (! preg_match('/^hand:([a-f0-9]{20}):(theme(?:-love|-work|-choice)?|open|[1-6]|retry-[a-f0-9]{12})$/D', $action, $match)) {
+        if (! preg_match('/^hand:([a-f0-9]{20}):(theme(?:-love|-work|-choice)?|open|cancel|[1-6]|retry-[a-f0-9]{12})$/D', $action, $match)) {
             return;
         }
         [, $token, $move] = $match;
         $key = "hand:$path";
         $hand = Cache::get($key);
-        if (($hand['token'] ?? null) !== $token || ($hand['message'] ?? $message) !== $message) {
+        if (($hand['token'] ?? null) !== $token) {
+            return;
+        }
+        if ($hand['mystic'] ?? false) {
+            if ($move === 'cancel' && $hand['stage'] === 'choosing' && ($hand['message'] ?? $message) === $message) {
+                Cache::forget($key);
+                try {
+                    ($hand['photo'] ?? false)
+                        ? $this->telegram->editCaption($id, $message, 'Расклад отменён.', [])
+                        : $this->telegram->editMessage($id, $message, 'Расклад отменён.', []);
+                } catch (\RuntimeException) {
+                    // The hand is invalidated even if the old Telegram message cannot be edited.
+                }
+                $this->home($id, $path);
+            } elseif ($move !== 'cancel') {
+                $this->ritual($id, $message, $path, $move, $zone, $hand);
+            }
+
+            return;
+        }
+        if (($hand['message'] ?? $message) !== $message) {
             return;
         }
         if ($hand['stage'] === 'done' && empty($hand['dirty'])) {
