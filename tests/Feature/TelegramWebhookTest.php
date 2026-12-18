@@ -29,6 +29,7 @@ class TelegramWebhookTest extends TestCase
             'tarot.cloudflare.account' => str_repeat('a', 32),
             'tarot.cloudflare.key' => 'cf-test-only',
             'tarot.groq.key' => null,
+            'tarot.groq.model' => 'openai/gpt-oss-120b',
             'tarot.order' => ['cloudflare', 'groq'],
             'tarot.openai.key' => null,
             'tarot.openai.user_limit' => 5,
@@ -715,6 +716,8 @@ class TelegramWebhookTest extends TestCase
         $this->assertSame($text, $this->interact($key));
         $this->assertCount(2, $this->providers());
         $this->assertSame($this->providers()[0][0]['messages'], $this->providers()[1][0]['messages']);
+        $this->assertTrue($this->providers()[1][0]['response_format']['json_schema']['strict']);
+        $this->assertSame($this->providers()[0][0]['response_format']['json_schema'], $this->providers()[1][0]['response_format']['json_schema']['schema']);
         $this->completeSpread('spread:0000000000000002');
         $this->assertSame(self::GROQ, $this->providers()[2][0]->url());
         $this->travel(61)->seconds();

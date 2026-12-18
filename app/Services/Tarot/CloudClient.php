@@ -41,6 +41,14 @@ final class CloudClient
             } else {
                 $url = 'https://api.groq.com/openai/v1/chat/completions';
                 $body = ['model' => $model, 'response_format' => ['type' => 'json_object']];
+                if (in_array($model, ['openai/gpt-oss-120b', 'openai/gpt-oss-20b'], true)) {
+                    $body['reasoning_effort'] = 'low';
+                    $body['max_tokens'] = 2048;
+                    $body['response_format'] = [
+                        'type' => 'json_schema',
+                        'json_schema' => ['name' => 'reading', 'strict' => true, 'schema' => $schema],
+                    ];
+                }
             }
             $instructions = $system.' Верни только JSON по схеме: '.json_encode($schema, JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR);
             try {

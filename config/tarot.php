@@ -12,7 +12,7 @@ return [
     ],
     'groq' => [
         'key' => env('GROQ_API_KEY'),
-        'model' => env('GROQ_MODEL', 'llama-3.3-70b-versatile'),
+        'model' => env('GROQ_MODEL', 'openai/gpt-oss-120b'),
     ],
     'ollama' => [
         'model' => env('OLLAMA_MODEL', 'qwen2.5:3b'),
