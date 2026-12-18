@@ -41,7 +41,7 @@ class Interpreter
         };
     }
 
-    public function explain(int $id, string $type, array $result, ?string $day = null): string
+    public function explain(int $id, string $type, array $result, ?string $day = null, ?string $topic = null): string
     {
         $provider = config('tarot.provider');
         if (! $this->allowed($type, $result) || ! in_array($provider, ['ollama', 'openai', 'cloud'], true)
@@ -51,10 +51,14 @@ class Interpreter
 
         try {
             $user = hash_hmac('sha256', (string) $id, config('app.key'));
-            $answer = Cache::lock("gpt:busy:$user", 45)->get(function () use ($provider, $user, $day, $type, $result) {
+            $answer = Cache::lock("gpt:busy:$user", 45)->get(function () use ($provider, $user, $day, $type, $result, $topic) {
                 $ttl = 259200;
                 if ($provider === 'cloud' && $day === null) {
-                    $day = hash('sha256', serialize([$type, $result]));
+                    $cacheInput = [$type, $result];
+                    if (isset(DailyCard::TOPICS[$topic])) {
+                        $cacheInput[] = DailyCard::TOPICS[$topic];
+                    }
+                    $day = hash('sha256', serialize($cacheInput));
                     $ttl = 86400;
                 }
                 $key = "$provider:daily:$user:$day";
@@ -64,7 +68,7 @@ class Interpreter
                 if ($provider === 'openai' && ! $this->reserve($user)) {
                     return 'Дневной лимит трактовок исчерпан.';
                 }
-                $text = $this->generate($type, $result);
+                $text = $this->generate($type, $result, $topic);
                 if ($day !== null && $text !== null) {
                     Cache::put($key, $text, $ttl);
                 }
@@ -163,19 +167,22 @@ class Interpreter
         return $input;
     }
 
-    public function clarify(string $kind, array $cards, array $numbers): ?string
+    public function clarify(string $kind, array $cards, array $numbers, ?string $topic = null): ?string
     {
         $input = $this->positionInput($cards, $numbers);
         if (! $input || ! in_array($kind, ['act', 'focus'], true)) {
             return null;
+        }
+        if (isset(DailyCard::TOPICS[$topic]) && array_keys($cards) === DailyCard::POSITIONS) {
+            $input['тема'] = DailyCard::TOPICS[$topic];
         }
         $action = $kind === 'act';
         $input['уточнение'] = $action ? 'Что я могу сделать?' : 'На что обратить внимание?';
 
         return $this->shortAnswer($input,
             $action ? ['Действие'] : ['Нюанс', 'Вопрос'],
-            $action ? 'Предложи одно конкретное действие, которое я могу выполнить самостоятельно на основе этих карт.'
-                : 'В поле Нюанс опиши одним полным предложением, какое противоречие между позициями можно упустить. В поле Вопрос задай один вопрос для размышления.');
+            $action ? 'Предложи одно конкретное действие, которое я могу выполнить самостоятельно на основе этих карт и темы, если она указана.'
+                : 'В поле Нюанс опиши одним полным предложением, какое противоречие между позициями можно упустить в рамках темы, если она указана. В поле Вопрос задай один вопрос для размышления.');
     }
 
     public function personalYear(int $year, int $number): ?string
@@ -222,7 +229,7 @@ class Interpreter
         }
     }
 
-    public function positions(array $cards, array $numbers = []): ?array
+    public function positions(array $cards, array $numbers = [], ?string $topic = null): ?array
     {
         $input = $this->positionInput($cards, $numbers);
         if (! $input) {
@@ -231,6 +238,9 @@ class Interpreter
         $pair = array_keys($cards) === DailyCard::PAIR;
         if (config('tarot.provider') === 'cloud') {
             $input['тип'] = $pair ? 'Прогноз для пары' : 'Расклад на три карты';
+        }
+        if (! $pair && isset(DailyCard::TOPICS[$topic])) {
+            $input['тема'] = DailyCard::TOPICS[$topic];
         }
         $fields = [...array_keys($cards), 'Вывод', 'Вопрос'];
         $labels = $pair
@@ -246,6 +256,7 @@ class Interpreter
         $system = 'Дай по порядку трактовки таро на русском, учитывая позицию каждой карты. '
             .'Покажи смысл символа через конкретные действия одним коротким предложением. Не упоминай карты и цифры. '
             .'Вывод связывает карты, вопрос для размышления заканчивается знаком вопроса. Без обещаний и предсказаний.'
+            .(isset($input['тема']) ? ' Свяжи трактовки и вывод с выбранной темой.' : '')
             .($pair ? ' Что помогает и чего не хватает для близости. Сравни ожидания и назови точки согласия и различия. Учитывай числа жизненного пути только для совместимости, если они даны. Договорённости о работе. Поддержка в споре. Кармическая связь — только метафора повторяющегося урока, без судьбы и прошлых жизней. Для будущего сформулируй условие и возможное направление через «если» и «может». Не утверждай, что знаешь чувства людей. Без процентов, обещаний брака или расставания.' : '');
         try {
             return $this->structured($input, $system, $labels, $pair ? 490 : 320,
@@ -286,12 +297,17 @@ class Interpreter
         }
     }
 
-    private function generate(string $type, array $result): ?string
+    private function generate(string $type, array $result, ?string $topic = null): ?string
     {
         $instructions = 'На русском языке предложи возможный смысл символов с учётом позиций. '
                     .'В interpretation дай 2–4 коротких предложения с точками, в question один вопрос для самоанализа. '
                     .'Не называй карты, животных и числа. Без предсказаний, обещаний событий, медицинских, юридических и финансовых советов.';
-        $input = json_encode(compact('type', 'result'), JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR);
+        $reading = compact('type', 'result');
+        if ($type === 'Расклад на три карты' && isset(DailyCard::TOPICS[$topic])) {
+            $reading['topic'] = DailyCard::TOPICS[$topic];
+            $instructions .= ' Свяжи трактовку с выбранной темой.';
+        }
+        $input = json_encode($reading, JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR);
         $schema = [
             'type' => 'object',
             'properties' => ['interpretation' => ['type' => 'string'], 'question' => ['type' => 'string']],
@@ -300,7 +316,7 @@ class Interpreter
         ];
 
         if (config('tarot.provider') === 'cloud') {
-            return $this->structured(compact('type', 'result'), $instructions, ['interpretation', 'question'], 200,
+            return $this->structured($reading, $instructions, ['interpretation', 'question'], 200,
                 fn (string $raw) => $this->validateText($raw));
         }
 

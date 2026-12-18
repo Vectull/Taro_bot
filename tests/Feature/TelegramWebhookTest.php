@@ -48,10 +48,49 @@ class TelegramWebhookTest extends TestCase
             'text' => '/start',
         ]])->assertOk()->assertExactJson(['ok' => true]);
 
-        Http::assertSent(fn (Request $r) => str_ends_with($r->url(), '/sendMessage')
-            && $r['chat_id'] === 42
-            && $r['reply_markup']['inline_keyboard'][0][0]['callback_data'] === 'daily_card');
-        Http::assertSentCount(1);
+        $request = Http::recorded()->sole()[0];
+        $this->assertStringEndsWith('/sendPhoto', $request->url());
+        $parts = array_column($request->data(), 'contents', 'name');
+        $this->assertSame('42', (string) $parts['chat_id']);
+        $this->assertSame('Что подскажут карты?', $parts['caption']);
+        $this->assertTrue($request->hasFile('photo', null, 'lunar-welcome.png'));
+        $rows = json_decode($parts['reply_markup'], true)['inline_keyboard'];
+        $this->assertSame([['Начать расклад'], ['Карта дня'], ['О себе', 'Дневник']], array_map(fn ($row) => array_column($row, 'text'), $rows));
+        $this->assertMatchesRegularExpression('/^spread:[a-f0-9]{16}$/D', $rows[0][0]['callback_data']);
+        $this->assertSame('daily_card', $rows[1][0]['callback_data']);
+    }
+
+    public function test_home_falls_back_to_the_same_keyboard_if_photo_is_rejected(): void
+    {
+        // Isolate the more specific fake from the wildcard stub in setUp.
+        Http::swap(new \Illuminate\Http\Client\Factory);
+        Http::preventStrayRequests();
+        Http::fake([
+            'https://api.telegram.org/*/sendPhoto' => Http::response(['ok' => false], 400),
+            'https://api.telegram.org/*/sendMessage' => Http::response(['ok' => true]),
+        ]);
+
+        $this->assertSame('Что подскажут карты?', $this->interact('/start', input: true));
+        $rows = Http::recorded()->last()[0]['reply_markup']['inline_keyboard'];
+        $this->assertSame([['Начать расклад'], ['Карта дня'], ['О себе', 'Дневник']], array_map(fn ($row) => array_column($row, 'text'), $rows));
+        Http::assertSentCount(2);
+    }
+
+    public function test_nested_navigation_does_not_require_profile_data(): void
+    {
+        $this->interact('about');
+        $this->assertSame('totem', $this->button('totem'));
+        $this->assertSame('profile', $this->button('profile'));
+        $this->interact($this->button('numerology'));
+        $this->assertSame('years', $this->button('years'));
+        $this->assertSame('number', $this->button('number'));
+        $this->assertStringContainsString('дату рождения в профиле', $this->interact('years'));
+        $this->assertStringContainsString('Профиль', $this->interact('/settings', input: true));
+        $this->assertSame('zone', $this->button('zone'));
+        $this->interact('spread');
+        $this->assertSame('pair', $this->button('pair'));
+        $this->assertStringContainsString('Сохранённой пары нет', $this->interact('pair'));
+        Http::assertNotSent(fn (Request $r) => ! str_contains($r->url(), 'api.telegram.org'));
     }
 
     public function test_secret_is_required_and_fails_closed(): void
@@ -102,9 +141,10 @@ class TelegramWebhookTest extends TestCase
     private function startSpread(string $action = 'spread', int $id = 987654321): string
     {
         $this->interact($action, $id);
-        $topic = $this->button('hand:');
+        $request = Http::recorded(fn (Request $r) => str_ends_with($r->url(), '/sendMessage'))->last()[0];
+        $topic = collect(array_merge(...$request['reply_markup']['inline_keyboard']))
+            ->first(fn ($button) => $button['text'] === 'Общий')['callback_data'];
         $this->interact($topic, $id);
-        $this->interact($this->button('hand:'), $id);
 
         return substr($topic, 0, -5);
     }
@@ -129,7 +169,8 @@ class TelegramWebhookTest extends TestCase
             ],
         ])->assertOk();
 
-        return Http::recorded(fn (Request $r) => preg_match('~/(sendMessage|editMessageText)$~', $r->url()) === 1)->last()[0]['text'];
+        $reply = Http::recorded(fn (Request $r) => preg_match('~/(sendMessage|sendPhoto|editMessageText)$~', $r->url()) === 1)->last()[0];
+        return $reply->isMultipart() ? array_column($reply->data(), 'contents', 'name')['caption'] : $reply['text'];
     }
 
     public function test_local_dates_and_profile_deletion(): void
@@ -359,6 +400,8 @@ class TelegramWebhookTest extends TestCase
         $key = 'spread:0123456789abcdef';
         $text = $this->completeSpread($key);
         $this->assertSame($text, $this->interact($key));
+        $this->assertStringNotContainsString('Разбор темы', $text);
+        $text = $this->interact($this->button('details:'));
         $this->assertCount(1, $this->localCalls());
         $request = $this->localCalls()[0][0];
         $cards = json_decode($request['prompt'], true)['позиции'];
@@ -493,6 +536,7 @@ class TelegramWebhookTest extends TestCase
             ->push($answer(['Действие' => 'Запиши, что зависит от тебя.']))
             ->push($answer(['Нюанс' => 'Важна пауза перед выбором.', 'Вопрос' => 'Что можно отложить?'])));
         $this->completeSpread('spread');
+        $this->interact($this->button('details:'));
         $act = $this->button('act:');
         $focus = $this->button('focus:');
         $this->assertStringContainsString('ещё раз', $this->interact($act));
@@ -512,6 +556,7 @@ class TelegramWebhookTest extends TestCase
         $this->fakePositions();
         $this->completeSpread('spread');
         $save = $this->button('save:');
+        $this->interact($this->button('details:'));
         $act = $this->button('act:');
         $this->assertStringContainsString('пуст', $this->interact('journal'));
         $this->interact($save);
@@ -645,6 +690,7 @@ class TelegramWebhookTest extends TestCase
         $this->fakePositions(Http::sequence()
             ->push($reply('Карта'))->push($reply('Спешка мешает услышать собеседника.')));
         $this->completeSpread('spread');
+        $this->interact($this->button('details:'));
         $focus = $this->button('focus:');
         $this->assertStringContainsString('ещё раз', $this->interact($focus));
         $this->assertStringContainsString('Спешка', $this->interact($focus));
@@ -825,9 +871,9 @@ class TelegramWebhookTest extends TestCase
         $this->assertEmpty(array_diff($deck, require resource_path('tarot/major_arcana.php')));
         $board = $this->edits()->last();
         $rows = $board['reply_markup']['inline_keyboard'];
-        $this->assertSame([3, 3], array_map('count', $rows));
+        $this->assertSame([3, 3, 1, 1], array_map('count', $rows));
         $this->assertStringContainsString('Открыто 0 из 3', $board['text']);
-        foreach (array_merge(...$rows) as $index => $button) {
+        foreach (array_merge(...array_slice($rows, 0, 2)) as $index => $button) {
             $this->assertSame((string) ($index + 1), $button['text']);
             $this->assertSame($prefix.($index + 1), $button['callback_data']);
         }
@@ -872,8 +918,33 @@ class TelegramWebhookTest extends TestCase
                 $this->assertStringNotContainsString($deck[$hidden], $message['text']);
             }
         }
-        $this->assertSame(['Что я могу сделать?', 'На что обратить внимание?', 'Сохранить в дневник', 'Меню'],
+        $this->assertSame(['Полная трактовка', 'Сохранить в дневник', 'В меню'],
             array_column(array_column($finished['reply_markup']['inline_keyboard'], 0), 'text'));
+        $this->interact($this->button('details:'));
+        $this->assertNotEmpty($this->button('act:'));
+        $this->assertCount(1, $this->localCalls());
+    }
+
+    public function test_themed_reading_uses_selected_theme_and_details_need_no_second_request(): void
+    {
+        $this->fakePositions();
+        $this->interact('spread');
+        $topic = $this->button('hand:');
+        $this->assertStringEndsWith(':theme-love', $topic);
+        $this->assertStringContainsString('Любовь', $this->interact($topic));
+        $prefix = substr($topic, 0, -strlen('theme-love'));
+        foreach ([2, 1, 4] as $choice) {
+            $summary = $this->interact($prefix.$choice);
+        }
+        $this->assertStringContainsString('Вывод:', $summary);
+        $this->assertCount(1, $this->localCalls());
+        $input = json_decode($this->localCalls()[0][0]['prompt'], true);
+        $this->assertSame('Любовь', $input['тема']);
+        $this->assertSame(DailyCard::POSITIONS, array_column($input['позиции'], 'позиция'));
+        $details = $this->button('details:');
+        $this->assertStringContainsString('Любовь', $this->interact($details));
+        $this->assertStringContainsString('Расклад недоступен', $this->interact($details, 42));
+        $this->assertCount(1, $this->localCalls());
     }
 
     public function test_hand_rejects_strangers_old_messages_superseded_and_expired_buttons(): void

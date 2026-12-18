@@ -13,6 +13,24 @@ class TelegramClient
         $this->request('sendMessage', ['chat_id' => $chatId, 'text' => $text] + $options);
     }
 
+    public function sendPhoto(int $chatId, string $path, string $caption, array $rows): bool
+    {
+        if (! is_readable($path) || ($image = file_get_contents($path)) === false) {
+            return false;
+        }
+        try {
+            $this->request('sendPhoto', [
+                'chat_id' => $chatId,
+                'caption' => $caption,
+                'reply_markup' => json_encode(['inline_keyboard' => $rows], JSON_THROW_ON_ERROR),
+            ], $image);
+
+            return true;
+        } catch (RuntimeException) {
+            return false;
+        }
+    }
+
     public function editMessage(int $chatId, int $messageId, string $text, array $rows): void
     {
         $this->request('editMessageText', [
@@ -37,7 +55,7 @@ class TelegramClient
         ]);
     }
 
-    private function request(string $method, array $payload): void
+    private function request(string $method, array $payload, ?string $image = null): void
     {
         $token = (string) config('services.telegram.bot_token');
         if (! preg_match('/^\d+:[A-Za-z0-9_-]+$/D', $token)) {
@@ -45,8 +63,11 @@ class TelegramClient
         }
 
         try {
-            $response = Http::withoutRedirecting()->connectTimeout(3)->timeout(5)
-                ->post("https://api.telegram.org/bot{$token}/{$method}", $payload);
+            $request = Http::withoutRedirecting()->connectTimeout(3)->timeout(5);
+            if ($image !== null) {
+                $request->attach('photo', $image, 'lunar-welcome.png', ['Content-Type' => 'image/png']);
+            }
+            $response = $request->post("https://api.telegram.org/bot{$token}/{$method}", $payload);
         } catch (Throwable) {
             // Do not leak the API URL containing the token in an exception.
             throw new RuntimeException("Нет соединения с Telegram API ({$method}).");

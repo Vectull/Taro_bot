@@ -9,6 +9,12 @@ class DailyCard
 {
     public const POSITIONS = ['Ситуация', 'Что мешает', 'На что обратить внимание'];
 
+    public const TOPICS = [
+        'love' => 'Любовь',
+        'work' => 'Работа',
+        'choice' => 'Сложный выбор',
+    ];
+
     public const PAIR = ['Любовь', 'Совместимость', 'Деловые отношения', 'Эмоциональная связь', 'Кармическая связь', 'Будущее'];
 
     private array $cards;
@@ -50,22 +56,25 @@ class DailyCard
         return $this->reading($this->draw(self::PAIR), $numbers, $zone);
     }
 
-    public function selectedReading(array $cards, string $zone, int $userId): array
+    public function selectedReading(array $cards, string $zone, int $userId, ?string $topic = null): array
     {
         if (array_keys($cards) !== self::POSITIONS || count(array_unique($cards)) !== 3 || array_diff($cards, $this->cards)) {
             throw new \InvalidArgumentException('Invalid spread');
         }
 
-        return $this->reading($cards, [], $zone, $userId);
+        return $this->reading($cards, [], $zone, $userId, $topic);
     }
 
-    private function reading(array $cards, array $numbers, string $zone, ?int $userId = null): array
+    private function reading(array $cards, array $numbers, string $zone, ?int $userId = null, ?string $topic = null): array
     {
         $pair = array_keys($cards) === self::PAIR;
 
         $remote = ! $pair && config('tarot.provider') === 'openai';
-        $parts = $remote ? null : $this->interpreter->positions($cards, $numbers);
-        $fallback = $remote ? $this->interpreter->explain($userId, 'Расклад на три карты', $cards) : 'Трактовка сейчас недоступна.';
+        $parts = $remote ? null : $this->interpreter->positions($cards, $numbers, $topic);
+        $fallback = $remote
+            ? $this->interpreter->explain($userId, 'Расклад на три карты', $cards, topic: $topic)
+            : 'Трактовка сейчас недоступна.';
+        $title = self::TOPICS[$topic] ?? 'Твой расклад';
 
         return [
             'id' => bin2hex(random_bytes(12)),
@@ -75,14 +84,19 @@ class DailyCard
             'pair' => $pair,
             'cards' => $cards,
             'numbers' => $numbers,
-            'text' => $this->render($cards, $parts, $fallback, $numbers),
+            'text' => $this->render($cards, $parts, $fallback, $numbers, self::TOPICS[$topic] ?? null),
+            ...($pair ? [] : [
+                'topic' => $topic,
+                'summary' => $this->render($cards, null, $parts
+                    ? 'Вывод: '.$parts['Вывод']."\n\n".$parts['Вопрос'] : $fallback, [], $title),
+            ]),
             'answers' => [],
         ];
     }
 
-    private function render(array $cards, ?array $parts, string $fallback, array $numbers = []): string
+    private function render(array $cards, ?array $parts, string $fallback, array $numbers = [], ?string $title = null): string
     {
-        $text = count($cards) === 3 ? 'Расклад на три карты' : 'Общий прогноз для пары';
+        $text = $title ?? (count($cards) === 3 ? 'Расклад на три карты' : 'Общий прогноз для пары');
         if ($parts && count($cards) === 6) {
             $text .= "\nКармическая связь здесь — метафора повторяющихся тем. Будущее описано как один из возможных сценариев.";
         }
