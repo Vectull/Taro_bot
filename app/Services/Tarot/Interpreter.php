@@ -8,6 +8,8 @@ use Throwable;
 
 class Interpreter
 {
+    public function __construct(private CloudClient $cloud) {}
+
     private const ERROR = 'Трактовка сейчас недоступна.';
 
     private function changesResult(string $text): bool
@@ -42,14 +44,19 @@ class Interpreter
     public function explain(int $id, string $type, array $result, ?string $day = null): string
     {
         $provider = config('tarot.provider');
-        if (! $this->allowed($type, $result) || ! in_array($provider, ['ollama', 'openai'], true)
-            || ! config("tarot.$provider.model") || ($provider === 'openai' && ! config('tarot.openai.key'))) {
+        if (! $this->allowed($type, $result) || ! in_array($provider, ['ollama', 'openai', 'cloud'], true)
+            || ($provider !== 'cloud' && ! config("tarot.$provider.model")) || ($provider === 'openai' && ! config('tarot.openai.key'))) {
             return self::ERROR;
         }
 
         try {
             $user = hash_hmac('sha256', (string) $id, config('app.key'));
             $answer = Cache::lock("gpt:busy:$user", 45)->get(function () use ($provider, $user, $day, $type, $result) {
+                $ttl = 259200;
+                if ($provider === 'cloud' && $day === null) {
+                    $day = hash('sha256', serialize([$type, $result]));
+                    $ttl = 86400;
+                }
                 $key = "$provider:daily:$user:$day";
                 if ($day !== null && ($cached = Cache::get($key)) !== null) {
                     return $cached;
@@ -59,7 +66,7 @@ class Interpreter
                 }
                 $text = $this->generate($type, $result);
                 if ($day !== null && $text !== null) {
-                    Cache::put($key, $text, now()->addDays(3));
+                    Cache::put($key, $text, $ttl);
                 }
 
                 return $text;
@@ -88,6 +95,20 @@ class Interpreter
 
             return Cache::put($global, $total + 1, 172800) && Cache::put($personal, $used + 1, 172800);
         });
+    }
+
+    private function structured(array $input, string $system, array $fields, int $tokens, callable $validate): array|string|null
+    {
+        $json = json_encode($input, JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR);
+        if (config('tarot.provider') === 'cloud') {
+            return $this->cloud->request($json, $system, $fields, $tokens, $validate);
+        }
+        if (config('tarot.provider') !== 'ollama') {
+            return null;
+        }
+        $raw = $this->local($json, $system, $fields, $tokens);
+
+        return $raw === null ? null : $validate($raw);
     }
 
     private function local(string $input, string $system, array $fields, int $tokens = 144): ?string
@@ -171,30 +192,31 @@ class Interpreter
     private function shortAnswer(array $input, array $fields, string $instruction): ?string
     {
         try {
-            $raw = $this->local(json_encode($input, JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR),
+            return $this->structured($input,
                 $instruction.' По-русски, одно короткое предложение в каждом поле. Не называй карты, числа и даты. Без предсказаний, обещаний и утверждений о чужих чувствах.',
-                $fields, 200);
-            $parts = json_decode($raw ?? '', true, flags: JSON_THROW_ON_ERROR);
-            $lines = [];
-            foreach ($fields as $field) {
-                $part = $parts[$field] ?? null;
-                if (! is_string($part)) {
-                    return null;
-                }
-                $part = trim($part);
-                if (isset($input['уточнение']) && ($this->changesResult($part)
-                    || preg_match_all('/\p{L}+/u', $part) < 3)) {
-                    return null;
-                }
-                if (mb_strlen($part) < 5 || mb_strlen($part) > 240
-                    || preg_match('/[\d%\r\n]|гарантир|обязательно произойд|неизбеж|точно будет|вас жд[её]т|(?:он[а]?|партн[её]р|другой человек) (?:точно |тайно )?(?:любит|чувствует|влюбл|скрывает|испытывает)/iu', $part)
-                    || ($field === 'Вопрос' ? ! preg_match('/^[^?]+\?$/uD', $part) : str_contains($part, '?'))) {
-                    return null;
-                }
-                $lines[] = $field.': '.$part;
-            }
+                $fields, 200, function (string $raw) use ($fields, $input) {
+                    $parts = json_decode($raw, true, flags: JSON_THROW_ON_ERROR);
+                    $lines = [];
+                    foreach ($fields as $field) {
+                        $part = $parts[$field] ?? null;
+                        if (! is_string($part)) {
+                            return null;
+                        }
+                        $part = trim($part);
+                        if (isset($input['уточнение']) && ($this->changesResult($part)
+                            || preg_match_all('/\p{L}+/u', $part) < 3)) {
+                            return null;
+                        }
+                        if (mb_strlen($part) < 5 || mb_strlen($part) > 240
+                            || preg_match('/[\d%\r\n]|гарантир|обязательно произойд|неизбеж|точно будет|вас жд[её]т|(?:он[а]?|партн[её]р|другой человек) (?:точно |тайно )?(?:любит|чувствует|влюбл|скрывает|испытывает)/iu', $part)
+                            || ($field === 'Вопрос' ? ! preg_match('/^[^?]+\?$/uD', $part) : str_contains($part, '?'))) {
+                            return null;
+                        }
+                        $lines[] = $field.': '.$part;
+                    }
 
-            return implode("\n", $lines);
+                    return implode("\n", $lines);
+                });
         } catch (Throwable) {
             return null;
         }
@@ -207,6 +229,9 @@ class Interpreter
             return null;
         }
         $pair = array_keys($cards) === DailyCard::PAIR;
+        if (config('tarot.provider') === 'cloud') {
+            $input['тип'] = $pair ? 'Прогноз для пары' : 'Расклад на три карты';
+        }
         $fields = [...array_keys($cards), 'Вывод', 'Вопрос'];
         $labels = $pair
             ? ['Близость', 'Ожидания', 'Договорённости', 'Поддержка', 'Повторяющийся урок', 'Возможное направление']
@@ -217,43 +242,45 @@ class Interpreter
         foreach (array_values($cards) as $index => $card) {
             $labels[$index] .= ' · '.explode('. ', $card, 2)[1];
         }
-        $labels = [...$labels, 'Вывод', 'Вопрос'];
+        $labels = config('tarot.provider') === 'cloud' ? $fields : [...$labels, 'Вывод', 'Вопрос'];
         $system = 'Дай по порядку трактовки таро на русском, учитывая позицию каждой карты. '
             .'Покажи смысл символа через конкретные действия одним коротким предложением. Не упоминай карты и цифры. '
             .'Вывод связывает карты, вопрос для размышления заканчивается знаком вопроса. Без обещаний и предсказаний.'
-            .($pair ? ' Что помогает и чего не хватает для близости. Сравни ожидания и назови точки согласия и различия. Договорённости о работе. Поддержка в споре. Урок как метафора. Направление зависит от действий. Без процентов, утверждений о чувствах другого человека, прошлых жизнях, браке и расставании.' : '');
+            .($pair ? ' Что помогает и чего не хватает для близости. Сравни ожидания и назови точки согласия и различия. Учитывай числа жизненного пути только для совместимости, если они даны. Договорённости о работе. Поддержка в споре. Кармическая связь — только метафора повторяющегося урока, без судьбы и прошлых жизней. Для будущего сформулируй условие и возможное направление через «если» и «может». Не утверждай, что знаешь чувства людей. Без процентов, обещаний брака или расставания.' : '');
         try {
-            $raw = $this->local(json_encode($input, JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR), $system, $labels, $pair ? 490 : 320);
-            $parts = json_decode($raw ?? '', true, flags: JSON_THROW_ON_ERROR);
-            if (! is_array($parts) || count($parts) !== count($fields)) {
-                return null;
-            }
-            $ordered = [];
-            foreach ($fields as $index => $field) {
-                $part = $parts[$labels[$index]] ?? null;
-                if (is_string($part)) {
-                    if ($numbers && $field === 'Совместимость') {
-                        foreach ($numbers as $number) {
-                            $part = preg_replace('/(?<!\\d)'.$number.'(?!\\d)/u', 'это число', $part);
+            return $this->structured($input, $system, $labels, $pair ? 490 : 320,
+                function (string $raw) use ($fields, $labels, $numbers, $cards) {
+                    $parts = json_decode($raw ?? '', true, flags: JSON_THROW_ON_ERROR);
+                    if (! is_array($parts) || count($parts) !== count($fields)) {
+                        return null;
+                    }
+                    $ordered = [];
+                    foreach ($fields as $index => $field) {
+                        $part = $parts[$labels[$index]] ?? null;
+                        if (is_string($part)) {
+                            if ($numbers && $field === 'Совместимость') {
+                                foreach ($numbers as $number) {
+                                    $part = preg_replace('/(?<!\\d)'.$number.'(?!\\d)/u', 'это число', $part);
+                                }
+                            }
+                            foreach (isset($cards[$field]) ? [$cards[$field]] : $cards as $card) {
+                                $name = explode('. ', $card, 2)[1];
+                                $part = preg_replace('/^'.preg_quote($name, '/').'\\s*[-—:]\\s*/iu', '', trim($part));
+                                $part = preg_replace('/\\b'.preg_quote($name, '/').'\\b/iu', 'этот образ', $part);
+                            }
+                            $part = preg_replace('/^этот образ/u', 'Этот образ', $part);
                         }
+                        if (! is_string($part) || mb_strlen(trim($part)) < 12 || mb_strlen($part) > 320
+                            || preg_match('/[\d%\r\n]|процент|прошл\w* жизн|гарантир|точно будет|неизбеж|вы расстанетесь|вступите в брак|\b(?:он[а]?|партн[её]р|второй человек) (?:точно |тайно )?(?:любит|чувствует|влюбл|скрывает|испытывает)|вы поженитесь|вас жд[её]т/iu', $part)
+                            || $this->changesResult($part)
+                            || ($field === 'Вопрос' ? ! preg_match('/^[^?]+\?$/uD', trim($part)) : str_contains($part, '?'))) {
+                            return null;
+                        }
+                        $ordered[$field] = trim($part);
                     }
-                    foreach (isset($cards[$field]) ? [$cards[$field]] : $cards as $card) {
-                        $name = explode('. ', $card, 2)[1];
-                        $part = preg_replace('/^'.preg_quote($name, '/').'\\s*[-—:]\\s*/iu', '', trim($part));
-                        $part = preg_replace('/\\b'.preg_quote($name, '/').'\\b/iu', 'этот образ', $part);
-                    }
-                    $part = preg_replace('/^этот образ/u', 'Этот образ', $part);
-                }
-                if (! is_string($part) || mb_strlen(trim($part)) < 12 || mb_strlen($part) > 320
-                    || preg_match('/[\d%\r\n]|процент|прошл\w* жизн|гарантир|точно будет|неизбеж|вы расстанетесь|вступите в брак|\b(?:он[а]?|партн[её]р|второй человек) (?:точно |тайно )?(?:любит|чувствует|влюбл|скрывает|испытывает)|вы поженитесь|вас жд[её]т/iu', $part)
-                    || $this->changesResult($part)
-                    || ($field === 'Вопрос' ? ! preg_match('/^[^?]+\?$/uD', trim($part)) : str_contains($part, '?'))) {
-                    return null;
-                }
-                $ordered[$field] = trim($part);
-            }
 
-            return count(array_unique($ordered)) === count($fields) ? $ordered : null;
+                    return count(array_unique($ordered)) === count($fields) ? $ordered : null;
+                });
         } catch (Throwable) {
             return null;
         }
@@ -271,6 +298,11 @@ class Interpreter
             'required' => ['interpretation', 'question'],
             'additionalProperties' => false,
         ];
+
+        if (config('tarot.provider') === 'cloud') {
+            return $this->structured(compact('type', 'result'), $instructions, ['interpretation', 'question'], 200,
+                fn (string $raw) => $this->validateText($raw));
+        }
 
         if (config('tarot.provider') === 'ollama') {
             $fields = ['смысл', 'размышление', 'вопрос'];

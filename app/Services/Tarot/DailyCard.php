@@ -45,7 +45,7 @@ class DailyCard
             return ['text' => $cached];
         }
         $result = $this->reading(false, [], $zone, $userId);
-        if (config('tarot.provider') === 'ollama') {
+        if (in_array(config('tarot.provider'), ['ollama', 'cloud'], true)) {
             Cache::put($key, $result, $ticket === 'legacy' ? 60 : 172800);
         }
 

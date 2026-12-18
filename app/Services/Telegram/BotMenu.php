@@ -44,7 +44,7 @@ class BotMenu
         }
         $rows = [];
         foreach ($buttons as $action => $label) {
-            if ($action === 'spread' && config('tarot.provider') === 'ollama') {
+            if ($action === 'spread' && in_array(config('tarot.provider'), ['ollama', 'cloud'], true)) {
                 $action .= ':'.bin2hex(random_bytes(8));
             }
             $rows[] = [['text' => $label, 'callback_data' => $action]];

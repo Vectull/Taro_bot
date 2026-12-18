@@ -26,6 +26,10 @@ class TelegramWebhookTest extends TestCase
             'services.telegram.bot_token' => self::TOKEN,
             'services.telegram.webhook_secret' => self::SECRET,
             'tarot.provider' => 'openai',
+            'tarot.cloudflare.account' => str_repeat('a', 32),
+            'tarot.cloudflare.key' => 'cf-test-only',
+            'tarot.groq.key' => null,
+            'tarot.order' => ['cloudflare', 'groq'],
             'tarot.openai.key' => null,
             'tarot.openai.user_limit' => 5,
             'tarot.openai.bot_limit' => 100,
@@ -618,6 +622,158 @@ class TelegramWebhookTest extends TestCase
         $this->assertStringContainsString('ещё раз', $this->interact($focus));
         $this->assertStringContainsString('Спешка', $this->interact($focus));
         $this->assertCount(3, $this->localCalls());
+    }
+
+    private const CF = 'https://api.cloudflare.com/client/v4/accounts/*';
+
+    private const GROQ = 'https://api.groq.com/openai/v1/chat/completions';
+
+    private function providers()
+    {
+        return Http::recorded(fn (Request $r) => ! str_starts_with($r->url(), 'https://api.telegram.org/'))->values();
+    }
+
+    private function cloudParts(array $positions): array
+    {
+        $parts = [];
+        foreach ($positions as $position) {
+            $parts[$position] = "Разбор позиции «{$position}».";
+        }
+
+        return $parts + ['Вывод' => self::BODY, 'Вопрос' => self::QUESTION];
+    }
+
+    public function test_cloud_pair_is_one_private_request_without_groq_and_journal_is_offline(): void
+    {
+        config(['tarot.provider' => 'cloud']);
+        $parts = $this->cloudParts(DailyCard::PAIR);
+        Http::fake([self::CF => Http::response(['success' => true, 'result' => ['response' => $parts]])]);
+        $button = $this->pair(true);
+        $this->assertCount(0, $this->providers());
+        $first = $this->interact($button);
+        foreach ($parts as $part) {
+            $this->assertStringContainsString($part, $first);
+        }
+        $this->assertSame($first, $this->interact($button));
+        $this->interact($this->button('save:'));
+        $open = $this->button('open:');
+        $this->interact($open);
+        $this->interact($this->button('note:'));
+        $this->interact('Тайная запись', input: true);
+        $this->interact($open);
+        $this->assertCount(1, $this->providers());
+        $request = $this->providers()[0][0];
+        $this->assertTrue($request->hasHeader('Authorization', 'Bearer cf-test-only'));
+        $this->assertSame('json_schema', $request['response_format']['type']);
+        $this->assertSame(array_keys($parts), $request['response_format']['json_schema']['required']);
+        $payload = json_decode($request['messages'][1]['content'], true);
+        $this->assertSame(['позиции', 'числа жизненного пути', 'тип'], array_keys($payload));
+        $this->assertSame([4, 7], $payload['числа жизненного пути']);
+        $this->assertSame(DailyCard::PAIR, array_column($payload['позиции'], 'позиция'));
+        foreach (['Анастасия', 'Алексей', '1998', '2003', '987654321', 'Тайная запись', 'cf-test-only'] as $private) {
+            $this->assertStringNotContainsString($private, json_encode($request->data(), JSON_UNESCAPED_UNICODE));
+        }
+    }
+
+    public function test_cloud_rate_limit_falls_back_with_identical_cards_and_honours_pause(): void
+    {
+        config(['tarot.provider' => 'cloud', 'tarot.groq.key' => 'groq-test-only']);
+        $parts = $this->cloudParts(DailyCard::POSITIONS);
+        Http::fake([
+            self::CF => Http::sequence()->push([], 429, ['Retry-After' => '60'])->push(['result' => ['response' => $parts]]),
+            self::GROQ => Http::response(['choices' => [['message' => ['content' => json_encode($parts)]]]]),
+        ]);
+        $key = 'spread:0000000000000001';
+        $text = $this->interact($key);
+        $this->assertStringContainsString(self::QUESTION, $text);
+        $this->assertSame($text, $this->interact($key));
+        $this->assertCount(2, $this->providers());
+        $this->assertSame($this->providers()[0][0]['messages'], $this->providers()[1][0]['messages']);
+        $this->interact('spread:0000000000000002');
+        $this->assertSame(self::GROQ, $this->providers()[2][0]->url());
+        $this->travel(61)->seconds();
+        $this->interact('spread:0000000000000003');
+        $this->assertCount(4, $this->providers());
+        $this->assertStringContainsString('api.cloudflare.com', $this->providers()[3][0]->url());
+    }
+
+    public function test_invalid_cloud_answer_uses_one_backup_even_on_validation_failure(): void
+    {
+        config(['tarot.provider' => 'cloud', 'tarot.groq.key' => 'test-groq', 'tarot.order' => ['cloudflare', 'groq', 'cloudflare']]);
+        $parts = $this->cloudParts(DailyCard::PAIR);
+        $parts['Будущее'] = 'Гарантирую свадьбу в мае.';
+        Http::fake([
+            self::CF => Http::response(['result' => ['response' => json_encode($parts)]]),
+            self::GROQ => Http::response(['choices' => [['message' => ['content' => '{}']]]]),
+        ]);
+        $key = $this->pair();
+        $text = $this->interact($key);
+        $this->assertStringContainsString('недоступна', $text);
+        $this->assertStringNotContainsString('Гарантирую', $text);
+        foreach (DailyCard::PAIR as $position) {
+            $this->assertStringContainsString($position.':', $text);
+        }
+        $this->assertSame($text, $this->interact($key));
+        $this->assertCount(2, $this->providers());
+    }
+
+    public function test_cloud_daily_cache_and_groq_first_timeout(): void
+    {
+        config(['tarot.provider' => 'cloud', 'tarot.groq.key' => 'test-groq', 'tarot.order' => ['groq', 'cloudflare']]);
+        Http::fake([
+            self::GROQ => Http::failedConnection(),
+            self::CF => Http::response(['result' => ['response' => ['interpretation' => self::BODY, 'question' => self::QUESTION]]]),
+        ]);
+        $first = $this->interact('daily_card');
+        $this->assertStringContainsString(self::BODY, $first);
+        $this->assertSame($first, $this->interact('daily_card'));
+        $this->assertCount(2, $this->providers());
+    }
+
+    public function test_cloud_without_reserve_does_not_contact_local_or_paid_services(): void
+    {
+        config(['tarot.provider' => 'cloud']);
+        Http::fake([self::CF => Http::response([], 503)]);
+        $this->assertStringContainsString('недоступна', $this->interact('spread'));
+        $this->assertCount(1, $this->providers());
+    }
+
+    public function test_cloud_year_and_clarification_use_only_calculated_data_after_server_error(): void
+    {
+        config(['tarot.provider' => 'cloud', 'tarot.groq.key' => 'test-groq']);
+        $year = ['Тема года' => 'Работа с планами', 'На что обратить внимание' => 'Выбор задач', 'Вопрос' => self::QUESTION];
+        Http::fake([
+            self::CF => Http::sequence()->pushStatus(502)
+                ->push(['result' => ['response' => $this->cloudParts(DailyCard::POSITIONS)]])
+                ->push(['result' => ['response' => ['Действие' => 'Запиши один посильный шаг.']]]),
+            self::GROQ => Http::response(['choices' => [['message' => ['content' => json_encode($year)]]]]),
+        ]);
+        $this->interact('birth');
+        $this->interact('15.07.1998', input: true);
+        $answer = $this->interact('years:2027');
+        $this->assertStringContainsString('Выбор задач', $answer);
+        $this->assertSame($answer, $this->interact('years:2027'));
+        $this->interact('spread');
+        $this->interact($this->button('save:'));
+        $open = $this->button('open:');
+        $this->interact($open);
+        $this->interact($this->button('note:'));
+        $this->interact('Заметка для себя', input: true);
+        $action = $this->button('act:');
+        $this->assertStringContainsString('посильный шаг', $this->interact($action));
+        $this->interact($action);
+        $calls = $this->providers();
+        $this->assertCount(4, $calls);
+        $this->assertSame(['тип' => 'Личный год', 'год' => 2027, 'число' => 6], json_decode($calls[1][0]['messages'][1]['content'], true));
+        $input = json_decode($calls[3][0]['messages'][1]['content'], true);
+        $this->assertSame(['позиции', 'уточнение'], array_keys($input));
+        $this->assertSame(json_decode($calls[2][0]['messages'][1]['content'], true)['позиции'], $input['позиции']);
+        foreach ($calls as [$request]) {
+            $body = json_encode($request->data(), JSON_UNESCAPED_UNICODE);
+            foreach (['Заметка для себя', '1998', '987654321'] as $private) {
+                $this->assertStringNotContainsString($private, $body);
+            }
+        }
     }
 
     private function telegram(array $body)
