@@ -802,6 +802,131 @@ class TelegramWebhookTest extends TestCase
         }
     }
 
+    private function activeHand(): array
+    {
+        return Cache::get('hand:profiles/'.hash_hmac('sha256', '987654321', config('app.key')));
+    }
+
+    private function edits()
+    {
+        return Http::recorded(fn (Request $r) => str_ends_with($r->url(), '/editMessageText'))
+            ->map(fn ($pair) => $pair[0])->values();
+    }
+
+    public function test_manual_cards_stay_hidden_and_only_the_third_pick_calls_the_model(): void
+    {
+        $this->fakePositions();
+        $prefix = $this->startSpread();
+        $deck = $this->activeHand()['deck'];
+        $this->assertCount(6, array_unique($deck));
+        $this->assertEmpty(array_diff($deck, require resource_path('tarot/major_arcana.php')));
+        $board = $this->edits()->last();
+        $rows = $board['reply_markup']['inline_keyboard'];
+        $this->assertSame([3, 3], array_map('count', $rows));
+        $this->assertStringContainsString('Открыто 0 из 3', $board['text']);
+        foreach (array_merge(...$rows) as $index => $button) {
+            $this->assertSame((string) ($index + 1), $button['text']);
+            $this->assertSame($prefix.($index + 1), $button['callback_data']);
+        }
+        foreach ($deck as $card) {
+            $this->assertStringNotContainsString(explode('. ', $card, 2)[1], $board['text']);
+        }
+        $this->interact($prefix.'open');
+        $this->assertSame($deck, $this->activeHand()['deck']);
+        $first = $this->interact($prefix.'5');
+        $this->assertStringContainsString('Открыто 1 из 3', $first);
+        $this->assertStringContainsString('Ситуация: '.$deck[5], $first);
+        $before = $this->edits()->count();
+        $this->interact($prefix.'5');
+        $this->interact($prefix.'open');
+        $this->assertCount($before, $this->edits());
+        $second = $this->interact($prefix.'2');
+        $this->assertStringContainsString('Открыто 2 из 3', $second);
+        $this->assertStringContainsString('Что мешает: '.$deck[2], $second);
+        $this->assertCount(0, $this->localCalls());
+
+        $update = ['update_id' => 731, 'callback_query' => [
+            'id' => 'third', 'data' => $prefix.'6', 'from' => ['id' => 987654321],
+            'message' => ['message_id' => 55, 'chat' => ['id' => 987654321, 'type' => 'private']],
+        ]];
+        $this->telegram($update)->assertOk();
+        $this->telegram($update)->assertOk();
+        $this->interact($prefix.'1');
+        $this->assertCount(1, $this->localCalls());
+        $payload = json_decode($this->localCalls()[0][0]['prompt'], true);
+        $this->assertSame(['позиции'], array_keys($payload));
+        $this->assertSame(DailyCard::POSITIONS, array_column($payload['позиции'], 'позиция'));
+        $this->assertSame([$deck[5], $deck[2], $deck[6]], array_column($payload['позиции'], 'карта'));
+        $events = Http::recorded(fn (Request $r) => ! str_ends_with($r->url(), '/answerCallbackQuery'))->values();
+        [$waiting,$model,$finished] = $events->slice(-3)->map(fn ($pair) => $pair[0])->values()->all();
+        $this->assertStringContainsString('Готовлю трактовку…', $waiting['text']);
+        $this->assertSame([], $waiting['reply_markup']['inline_keyboard']);
+        $this->assertSame(self::LOCAL, $model->url());
+        foreach ([$waiting, $finished] as $message) {
+            $this->assertSame(55, $message['message_id']);
+            $this->assertStringContainsString('На что обратить внимание: '.$deck[6], $message['text']);
+            foreach ([1, 3, 4] as $hidden) {
+                $this->assertStringNotContainsString($deck[$hidden], $message['text']);
+            }
+        }
+        $this->assertSame(['Что я могу сделать?', 'На что обратить внимание?', 'Сохранить в дневник', 'Меню'],
+            array_column(array_column($finished['reply_markup']['inline_keyboard'], 0), 'text'));
+    }
+
+    public function test_hand_rejects_strangers_old_messages_superseded_and_expired_buttons(): void
+    {
+        $this->fakePositions();
+        $old = $this->startSpread();
+        $prefix = $this->startSpread();
+        $state = $this->activeHand();
+        $before = $this->edits()->count();
+        $this->interact($old.'5');
+        $this->interact($prefix.'5', 42);
+        $this->telegram(['callback_query' => [
+            'id' => 'other', 'data' => $prefix.'2', 'from' => ['id' => 987654321],
+            'message' => ['message_id' => 56, 'chat' => ['id' => 987654321, 'type' => 'private']],
+        ]])->assertOk();
+        $this->assertSame($state, $this->activeHand());
+        $this->assertCount($before, $this->edits());
+        $this->travel(49)->hours();
+        $this->assertStringContainsString('истёк', $this->interact($prefix.'6'));
+        $this->assertStringStartsWith('spread:', $this->button('spread:'));
+        $this->assertCount(0, $this->localCalls());
+    }
+
+    public function test_retry_is_single_use_and_retains_all_three_selected_cards(): void
+    {
+        config(['tarot.provider' => 'cloud']);
+        Http::fake([self::CF => Http::sequence()->pushStatus(503)->pushStatus(503)
+            ->push(['result' => ['response' => $this->cloudParts(DailyCard::POSITIONS)]])]);
+        $prefix = $this->startSpread();
+        foreach ([5, 2, 6] as $slot) {
+            $failed = $this->interact($prefix.$slot);
+        }
+        $retry = $this->button($prefix.'retry-');
+        $this->assertSame('Повторить трактовку', $this->edits()->last()['reply_markup']['inline_keyboard'][0][0]['text']);
+        $this->interact($prefix.'6');
+        $this->assertCount(1, $this->providers());
+        $this->interact($retry);
+        $again = $this->button($prefix.'retry-');
+        $this->assertNotSame($retry, $again);
+        $this->interact($retry);
+        $this->assertCount(2, $this->providers());
+        $success = $this->interact($again);
+        $this->interact($again);
+        $this->assertCount(3, $this->providers());
+        $input = $this->providers()[0][0]['messages'];
+        foreach ($this->providers() as [$request]) {
+            $this->assertSame($input, $request['messages']);
+        }
+        foreach (json_decode($input[1]['content'], true)['позиции'] as $item) {
+            $this->assertStringContainsString($item['карта'], $failed);
+            $this->assertStringContainsString($item['карта'], $success);
+        }
+        $this->assertStringNotContainsString('Вывод:', $failed);
+        $this->assertStringContainsString(self::QUESTION, $success);
+    }
+
     private function telegram(array $body)
     {
         return $this->postJson(self::ENDPOINT, $body, [
